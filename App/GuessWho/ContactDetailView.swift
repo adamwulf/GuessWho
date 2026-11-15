@@ -827,6 +827,10 @@ struct ContactDetailView: View {
             // `.inset` pins section headers, and a pinned header can leave the
             // top scroll-edge blur over most of the pane (see TitledSection).
             .environment(\.sectionTitlesAsRows, true)
+            // `.inset` also pins section footers, which would hold a "more…"
+            // link at the bottom of the pane while its rows scroll behind it
+            // (see FooterSection).
+            .environment(\.sectionFootersAsRows, true)
             .environment(\.editMode, $editMode)
             .modifier(EditFieldAlert(
                 field: $editingField, draft: $fieldDraft,
@@ -1614,10 +1618,11 @@ struct ContactDetailView: View {
         // split so each multi-value TYPE (phone, email, url, address) gets its
         // OWN section — a deliberate departure from Apple's Contacts, which packs
         // every type into one card. The per-group "old"-row disclosure renders as
-        // a small blue-link section FOOTER (not an inline row), so it sits outside
-        // the section's grouped background. Ungrouped rows (department, dates,
-        // social, IM, relations) keep their relative position by collapsing into
-        // contiguous "other" sections.
+        // a small blue-link section footer, so it sits outside the section's
+        // grouped background (on Catalyst it is drawn as a row in the footer's
+        // place so it scrolls; see `FooterSection`). Ungrouped rows (department,
+        // dates, social, IM, relations) keep their relative position by
+        // collapsing into contiguous "other" sections.
         let rows = infoRows(for: contact)
         let runs = infoSectionRuns(for: rows)
         ForEach(runs) { run in
@@ -1637,12 +1642,13 @@ struct ContactDetailView: View {
 
     /// One info section for a single multi-value field group (phone/email/url/
     /// address). No header. The group's "old"-labeled rows hide behind a "more…"
-    /// section FOOTER styled as a small blue link; tapping it reveals them in the
-    /// section body and the footer disappears.
+    /// section footer styled as a small blue link; tapping it reveals them in the
+    /// section body and the footer disappears. `FooterSection` keeps the footer
+    /// scrolling with the list where the list style would pin it.
     @ViewBuilder
     private func groupedInfoSection(group: InfoRowData.FieldGroup, visible: [InfoRowData], hidden: [InfoRowData]) -> some View {
         let isExpanded = expandedFieldGroups.contains(group)
-        Section {
+        FooterSection {
             ForEach(visible) { row in
                 groupedInfoRow(row)
             }
