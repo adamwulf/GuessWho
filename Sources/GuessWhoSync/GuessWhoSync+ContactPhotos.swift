@@ -36,6 +36,13 @@ struct ContactPhotoWrite: Sendable {
     let isNew: Bool
 }
 
+/// What the `profilePhoto` cell says now, for telling when a cached photo went stale.
+struct CurrentContactPhotoCell: Sendable, Equatable {
+    let pointer: BlobPointer
+    /// Choosing the same photo again leaves the pointer identical, so this tells them apart.
+    let modifiedAt: Date
+}
+
 /// The cell-level rules, shared by every write.
 enum ContactPhotoCells {
     /// A fixed cell, so simultaneous first photos on two devices converge.
@@ -94,6 +101,17 @@ enum ContactPhotoCells {
             }
         }
         return cells.min { (rank($0), $0.id) < (rank($1), $1.id) }
+    }
+
+    /// The current photo's cell: the latest live `profilePhoto` cell, or nil when none
+    /// names a photo. Merging two identities can leave two. Every staleness check
+    /// picks it here, so a single read and the corpus walk can't disagree.
+    static func current(in fields: [String: SidecarCell]) -> CurrentContactPhotoCell? {
+        let cell = live(in: fields)
+            .filter { $0.name == ContactsRepository.profilePhotoFieldName }
+            .max { $0.cell.modifiedAt < $1.cell.modifiedAt }
+        guard let cell, let pointer = BlobPointer(from: cell.value) else { return nil }
+        return CurrentContactPhotoCell(pointer: pointer, modifiedAt: cell.cell.modifiedAt)
     }
 
     static func addedAt(_ cells: [Cell]) -> Date {
@@ -213,17 +231,16 @@ extension GuessWhoSync {
     }
 
     /// What the `profilePhoto` cell says now, for telling when a cached photo went
-    /// stale. One read is atomic, so this takes no lock.
-    func currentContactPhotoCell(at key: SidecarKey) throws -> (pointer: BlobPointer, modifiedAt: Date)? {
+    /// stale. One read is atomic, so this takes no lock. It does coordinated file I/O,
+    /// so keep it off the main actor. The corpus walk in `contactReloadProjection()`
+    /// picks the same cell for every contact.
+    func currentContactPhotoCell(at key: SidecarKey) throws -> CurrentContactPhotoCell? {
         guard let envelope = try sidecars.read(key) else { return nil }
-        let cell = ContactPhotoCells.live(in: envelope.fields)
-            .filter { $0.name == ContactsRepository.profilePhotoFieldName }
-            .max { $0.cell.modifiedAt < $1.cell.modifiedAt }
-        guard let cell, let pointer = BlobPointer(from: cell.value) else { return nil }
-        return (pointer, cell.cell.modifiedAt)
+        return ContactPhotoCells.current(in: envelope.fields)
     }
 
     /// Whether this photo's file, or a placeholder for it, has reached this device.
+    /// It touches the file system, so keep it off the main actor.
     func hasContactPhotoFile(at key: SidecarKey, blobID: String) throws -> Bool {
         try sidecars.blobPresence(blobId: blobID, for: key) != .missing
     }

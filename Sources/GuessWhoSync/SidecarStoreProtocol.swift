@@ -85,8 +85,9 @@ public protocol SidecarStoreProtocol {
 //
 // The per-entry Result is load-bearing. Some projections fail as a whole on a
 // bad read, while contactReloadProjection deliberately lets a contact failure
-// invalidate only timestamps and a link failure invalidate only link-derived
-// values. Keeping errors attached to their keys preserves both behaviors.
+// invalidate only timestamps (and mark only that contact's photo cell
+// unreadable) and a link failure invalidate only link-derived values. Keeping
+// errors attached to their keys preserves these behaviors.
 protocol SidecarCorpusReading {
     func walkCorpus(
         reading readKinds: Set<SidecarKind>,

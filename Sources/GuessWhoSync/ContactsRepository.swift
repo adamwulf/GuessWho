@@ -709,15 +709,20 @@ public final class ContactsRepository: NSObject {
     /// engine's single fused corpus pass. A contact or link read failure
     /// preserves the existing degrade-gracefully contract independently: only
     /// that source's derived cache(s) become empty.
+    ///
+    /// Returns the walk's projection whether or not this pass still owns
+    /// `refreshGeneration`, so the caller checks ownership itself. Nil means the
+    /// walk as a whole failed or there is no engine.
+    @discardableResult
     private func refreshFullSidecarProjectionCaches(
         generation: Int,
         groupIdentities pass: GroupIdentityPass = .none
-    ) async {
+    ) async -> GuessWhoSync.ContactReloadProjection? {
         guard let sync else {
             contactTimestampsByID = [:]
             linkedContactIDs = []
             linkCountsByID = [:]
-            return
+            return nil
         }
         let projection = try? await sync.contactReloadProjection()
         guard generation == refreshGeneration else {
@@ -732,14 +737,14 @@ public final class ContactsRepository: NSObject {
             // succeeds; when that fetch fails, resolution waits for the next
             // `.group` delivery or `loadGroups()`.
             if pass == .resolveAndRefreshAll { await refreshAllGroupIdentities() }
-            return
+            return projection
         }
         switch pass {
         case .none:
             break
         case .hierarchyOnly:
             await reloadGroupHierarchy()
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
         case .resolveAndRefreshAll:
             // `loadGroups()` and the contact reload race independently at app
             // start. If groups landed first, refresh their identity
@@ -753,22 +758,22 @@ public final class ContactsRepository: NSObject {
             } else {
                 await refreshAllGroupIdentities()
             }
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
         case .resolveAll:
             await refreshAllGroupIdentities(
                 groupKeys: projection?.groupKeys, refreshFingerprints: false)
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
             // A delivery that may name a `.group` sidecar may carry a placement
             // too (it shares the identity's envelope), and an unknown-scope one
             // may carry a folder. Re-read the hierarchy AFTER resolution, so a
             // newly arrived placement and its group appear together.
             await reloadGroupHierarchy()
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
         case .resolve(let keys):
             await refreshAllGroupIdentities(groupKeys: keys, refreshFingerprints: false)
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
             await reloadGroupHierarchy()
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration else { return projection }
         }
         contactTimestampsByID = projection?.timestamps ?? [:]
         let linkProjection = projection?.links
@@ -776,6 +781,7 @@ public final class ContactsRepository: NSObject {
         linkCountsByID = Dictionary(
             uniqueKeysWithValues: (linkProjection?.counts ?? [:]).map { ($0.key.id, $0.value) }
         )
+        return projection
     }
 
     // MARK: - Groups
@@ -5696,10 +5702,17 @@ public final class ContactsRepository: NSObject {
     /// writes nothing; and `writeGroupIdentity` skips a record that equals
     /// what is on disk. The pass never refreshes fingerprints, so an
     /// already-pinned identity costs one sidecar read and no Contacts fetch.
+    ///
+    /// Photo consumers are told (`postDidReload()`, `contactDataChanged: true`)
+    /// only when a photo they loaded went stale; see `stalePhotoPointers(in:projection:)`.
+    /// A delivery naming exact keys reads those of them that are loaded, off the
+    /// main actor, before anything else. A coarse delivery that may name a contact
+    /// checks every loaded photo against the corpus walk the full refresh already
+    /// does, so it reads no contact twice.
     private func refreshFromSidecarChange(_ changeSet: SidecarChangeSet, generation: Int) async {
         // Only a changed photo pointer invalidates photo consumers; notes and timestamps
         // keep their existing presentation-only refresh behavior.
-        let changedPhotoKeys = cachedPhotoPointersChanged(changeSet)
+        var changedPhotoKeys: Set<SidecarKey> = []
         defer {
             // Dropped only when the post fires: a superseded pass skips it, and the
             // pass that replaced it still needs to find these changes. A consumer
@@ -5717,7 +5730,8 @@ public final class ContactsRepository: NSObject {
             // reasoning covers `.groupFolder` and the hierarchy.
             let kinds = changeSet.changedKinds
             if kinds == [.groupFolder] {
-                // Only folders changed: no contact projection to re-read.
+                // Only folders changed: no contact projection to re-read, and no
+                // photo can have moved.
                 await refreshGroupHierarchyOnly(generation: generation)
                 return
             }
@@ -5729,9 +5743,16 @@ public final class ContactsRepository: NSObject {
             } else {
                 pass = .none
             }
-            await performFullSidecarProjectionRefresh(generation: generation, groupIdentities: pass)
+            let projection = await performFullSidecarProjectionRefresh(
+                generation: generation, groupIdentities: pass)
+            // A superseded pass posts nothing, so it skips the check too; the newer
+            // pass finds the same changes. Kinds that exclude `.contact` check nothing.
+            guard generation == refreshGeneration else { return }
+            changedPhotoKeys = await stalePhotoPointers(in: changeSet, projection: projection?.photoCells)
             return
         }
+
+        changedPhotoKeys = await stalePhotoPointers(in: changeSet, projection: nil)
 
         let contactKeys = Set(changedKeys.filter { $0.kind == .contact })
         let linksChanged = changedKeys.contains { $0.kind == .link }
@@ -5808,29 +5829,71 @@ public final class ContactsRepository: NSObject {
         postContactCellsDidChange(forContactKeys: contactKeys)
     }
 
-    /// The loaded entries this change makes stale.
-    private func cachedPhotoPointersChanged(_ changeSet: SidecarChangeSet) -> Set<SidecarKey> {
+    /// The loaded entries `changeSet` makes stale. The main actor only takes the
+    /// snapshot; every read, and the comparison, runs detached.
+    ///
+    /// With `projection` (a coarse delivery's corpus walk), each contact's current
+    /// photo cell comes from it, so no contact is read again; only an entry whose
+    /// file was missing checks whether the file has arrived. Without it (exact keys,
+    /// or a walk that failed as a whole) each entry's contact is read on its own.
+    /// The caller clears the entries and posts, and only while it still owns the
+    /// generation.
+    private func stalePhotoPointers(
+        in changeSet: SidecarChangeSet,
+        projection: GuessWhoSync.ContactPhotoCellProjection?
+    ) async -> Set<SidecarKey> {
         guard let sync else { return [] }
-        var changed: Set<SidecarKey> = []
-        for (key, previous) in loadedPhotoPointers {
-            if let keys = changeSet.changedKeys, !keys.contains(key) { continue }
-            if let kinds = changeSet.changedKinds, !kinds.contains(.contact) { continue }
+        let entries = loadedPhotoPointers(in: changeSet)
+        guard !entries.isEmpty else { return [] }
+        let log = Self.photoLog
+        return await Task.detached(priority: .userInitiated) {
+            Self.stalePhotoEntries(
+                entries,
+                log: log,
+                current: { key in
+                    if let projection { return try projection.cell(at: key) }
+                    return try sync.currentContactPhotoCell(at: key)
+                },
+                hasFile: { key, blobID in try sync.hasContactPhotoFile(at: key, blobID: blobID) }
+            )
+        }.value
+    }
+
+    /// The loaded entries `changeSet` could have made stale: the ones it names, or
+    /// every one when it names no key. None when its kinds exclude `.contact`.
+    private func loadedPhotoPointers(in changeSet: SidecarChangeSet) -> [SidecarKey: LoadedPhotoPointer] {
+        if let kinds = changeSet.changedKinds, !kinds.contains(.contact) { return [:] }
+        guard let keys = changeSet.changedKeys else { return loadedPhotoPointers }
+        return loadedPhotoPointers.filter { keys.contains($0.key) }
+    }
+
+    /// The entries that no longer match their contact's current photo cell: a new
+    /// pointer, a new `modifiedAt`, a removed photo, or a missing file that has
+    /// arrived. `current` throws when the contact couldn't be read, which counts as
+    /// stale: a failed read must not certify a cached image as current. Both
+    /// closures may do file I/O, so this never runs on the main actor.
+    nonisolated private static func stalePhotoEntries(
+        _ entries: [SidecarKey: LoadedPhotoPointer],
+        log: Logger,
+        current: (SidecarKey) throws -> CurrentContactPhotoCell?,
+        hasFile: (SidecarKey, String) throws -> Bool
+    ) -> Set<SidecarKey> {
+        var stale: Set<SidecarKey> = []
+        for (key, previous) in entries {
             do {
-                let current = try sync.currentContactPhotoCell(at: key)
-                if current?.pointer.jsonValue ?? .null != previous.pointer || current?.modifiedAt != previous.modifiedAt {
-                    changed.insert(key)
-                } else if previous.fileMissing, let current,
-                          try sync.hasContactPhotoFile(at: key, blobID: current.pointer.blobId) {
-                    changed.insert(key)
+                let cell = try current(key)
+                if cell?.pointer.jsonValue ?? .null != previous.pointer || cell?.modifiedAt != previous.modifiedAt {
+                    stale.insert(key)
+                } else if previous.fileMissing, let cell, try hasFile(key, cell.pointer.blobId) {
+                    stale.insert(key)
                 }
             } catch {
-                // A failed read must not certify a cached image as current.
-                Self.photoLog.error("photo cell read failed, treating the loaded photo as stale",
-                                    metadata: error.logMetadata(["id": .string(key.id)]))
-                changed.insert(key)
+                log.error("photo cell read failed, treating the loaded photo as stale",
+                          metadata: error.logMetadata(["id": .string(key.id)]))
+                stale.insert(key)
             }
         }
-        return changed
+        return stale
     }
 
     /// A delivery that can only have changed folders: re-read the hierarchy and
@@ -5868,12 +5931,17 @@ public final class ContactsRepository: NSObject {
     /// `.group`-change fallback (FIX D). The cache replace and post are gated on
     /// `generation`, so a newer refresh that began meanwhile is never
     /// overwritten by this one.
+    ///
+    /// Returns the walk's projection (nil when the walk failed or there is no
+    /// engine), so a coarse delivery can check loaded photos against it without
+    /// reading any contact again. The caller checks generation ownership itself.
+    @discardableResult
     private func performFullSidecarProjectionRefresh(
         generation: Int,
         groupIdentities pass: GroupIdentityPass
-    ) async {
-        await refreshFullSidecarProjectionCaches(generation: generation, groupIdentities: pass)
-        guard generation == refreshGeneration else { return }
+    ) async -> GuessWhoSync.ContactReloadProjection? {
+        let projection = await refreshFullSidecarProjectionCaches(generation: generation, groupIdentities: pass)
+        guard generation == refreshGeneration else { return projection }
         isLoading = false
         let affectsMailProjection: Bool
         switch pass {
@@ -5886,6 +5954,7 @@ public final class ContactsRepository: NSObject {
             contactDataChanged: false,
             mailContactProjectionChanged: affectsMailProjection
         )
+        return projection
     }
 
     /// Refresh just the contact timestamp entries named by a watcher delta.

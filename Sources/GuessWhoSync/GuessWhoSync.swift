@@ -128,11 +128,32 @@ public final class GuessWhoSync: @unchecked Sendable {
         var counts: [SidecarKey: Int]
     }
 
+    /// Every contact's current photo cell, as the corpus walk read it, so a coarse
+    /// watcher delivery can tell which loaded photos went stale without reading any
+    /// contact again. Unlike timestamps, a failed read counts against that contact
+    /// alone: one unreadable or not-yet-downloaded file must neither mark every loaded
+    /// photo stale nor hide every change.
+    struct ContactPhotoCellProjection: Sendable {
+        /// Contacts whose current photo cell names a photo, picked by
+        /// `ContactPhotoCells.current(in:)`.
+        var current: [SidecarKey: CurrentContactPhotoCell] = [:]
+        /// Contacts whose envelope couldn't be read, with the error.
+        var unreadable: [SidecarKey: any Error] = [:]
+
+        /// What `currentContactPhotoCell(at:)` would have returned for `key` during
+        /// the walk: nil for a contact with no envelope or no live photo cell, and
+        /// the read's error for one that couldn't be read.
+        func cell(at key: SidecarKey) throws -> CurrentContactPhotoCell? {
+            if let error = unreadable[key] { throw error }
+            return current[key]
+        }
+    }
+
     /// Every sidecar-derived value a wholesale contacts reload needs. Keeping
     /// these together lets the engine enumerate the corpus once and decode each
     /// relevant envelope once, while the repository still publishes its normal
     /// contact-shaped caches.
-    struct ContactReloadProjection: Sendable, Equatable {
+    struct ContactReloadProjection: Sendable {
         /// Nil means the contact-envelope portion failed and the repository
         /// should apply its existing empty-cache fallback for timestamps only.
         let timestamps: [String: ContactTimestamps]?
@@ -143,6 +164,9 @@ public final class GuessWhoSync: @unchecked Sendable {
         /// Reuses the reload's one corpus enumeration for the pre-existing
         /// group-identity refresh without reading group envelopes prematurely.
         let groupKeys: [SidecarKey]
+        /// Read from the same contact envelopes as `timestamps`, with failures
+        /// tracked per contact.
+        let photoCells: ContactPhotoCellProjection
     }
 
     /// Same label as the adapter/repository save breadcrumbs: every CNContact
@@ -1206,9 +1230,11 @@ public final class GuessWhoSync: @unchecked Sendable {
 
     /// Fused wholesale projection for `ContactsRepository.reload()` and its
     /// full sidecar refresh fallback. `allKeys()` runs once; contact envelopes
-    /// feed timestamps and link envelopes feed BOTH link-derived values.
+    /// feed timestamps and each contact's current photo cell, and link envelopes
+    /// feed BOTH link-derived values.
     func contactReloadProjection() throws -> ContactReloadProjection {
         var timestamps: [String: ContactTimestamps] = [:]
+        var photoCells = ContactPhotoCellProjection()
         var links = LinkEndpointProjection(endpoints: [], counts: [:])
         var groupKeys: [SidecarKey] = []
         var timestampsFailed = false
@@ -1220,16 +1246,25 @@ public final class GuessWhoSync: @unchecked Sendable {
         ) { key, readResult in
             switch key.kind {
             case .contact:
-                guard !timestampsFailed else { return }
+                // The walk has already read and decoded this envelope, so photo
+                // cells cost no extra I/O, and keep coming after a timestamp failure.
                 do {
                     guard let envelope = try readResult.get() else { return }
-                    timestamps[key.id] = ContactTimestamps(from: envelope)
+                    if !timestampsFailed {
+                        timestamps[key.id] = ContactTimestamps(from: envelope)
+                    }
+                    if let cell = ContactPhotoCells.current(in: envelope.fields) {
+                        photoCells.current[key] = cell
+                    }
                 } catch {
                     // The old standalone timestamp walk threw and the repository
                     // replaced ONLY that cache with empty. Record the same
                     // per-projection failure while continuing the fused link walk.
                     timestampsFailed = true
                     timestamps = [:]
+                    // A photo staleness check fails per contact, as reading each
+                    // contact on its own would.
+                    photoCells.unreadable[key] = error
                 }
             case .link:
                 guard !linksFailed else { return }
@@ -1255,7 +1290,8 @@ public final class GuessWhoSync: @unchecked Sendable {
         return ContactReloadProjection(
             timestamps: timestampsFailed ? nil : timestamps,
             links: linksFailed ? nil : links,
-            groupKeys: groupKeys
+            groupKeys: groupKeys,
+            photoCells: photoCells
         )
     }
 

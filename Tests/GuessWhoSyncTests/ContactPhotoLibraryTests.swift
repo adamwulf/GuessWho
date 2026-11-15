@@ -87,13 +87,19 @@ actor PhotoFaultContactStore: ContactStoreProtocol {
 }
 
 /// Once armed, fails an envelope write that changes the `profilePhoto` cell. A write
-/// that only adds another photo's cell still works.
+/// that only adds another photo's cell still works. It can also fail envelope reads
+/// or the listing of every key, and it counts envelope reads, and the reads and file
+/// checks made on the main thread.
 private final class CommitFailingSidecarStore: SidecarStoreProtocol, @unchecked Sendable {
     struct Failure: Error {}
     let base: SidecarStoreProtocol
     private let lock = NSLock()
     private var failing = false
     private var failingFile: (blobID: String, error: Error)?
+    private var failingReads: Set<SidecarKey> = []
+    private var failingListing = false
+    private var reads: [SidecarKey: Int] = [:]
+    private var mainThreadCalls = 0
     var failsPhotoCommits: Bool {
         get { lock.withLock { failing } }
         set { lock.withLock { failing = newValue } }
@@ -103,10 +109,40 @@ private final class CommitFailingSidecarStore: SidecarStoreProtocol, @unchecked 
         get { lock.withLock { failingFile } }
         set { lock.withLock { failingFile = newValue } }
     }
+    /// Reading these envelopes throws.
+    var failingEnvelopeReads: Set<SidecarKey> {
+        get { lock.withLock { failingReads } }
+        set { lock.withLock { failingReads = newValue } }
+    }
+    /// Listing every key throws, so a corpus walk fails as a whole.
+    var failsListing: Bool {
+        get { lock.withLock { failingListing } }
+        set { lock.withLock { failingListing = newValue } }
+    }
+    /// Envelope reads and file checks made on the main thread since `resetCounts()`.
+    var mainThreadCallCount: Int { lock.withLock { mainThreadCalls } }
 
     init(base: SidecarStoreProtocol) { self.base = base }
 
-    func read(_ key: SidecarKey) throws -> SidecarEnvelope? { try base.read(key) }
+    /// Envelope reads of `key` since `resetCounts()`.
+    func readCount(of key: SidecarKey) -> Int { lock.withLock { reads[key, default: 0] } }
+
+    func resetCounts() {
+        lock.withLock {
+            reads = [:]
+            mainThreadCalls = 0
+        }
+    }
+
+    func read(_ key: SidecarKey) throws -> SidecarEnvelope? {
+        let fails = lock.withLock {
+            reads[key, default: 0] += 1
+            if Thread.isMainThread { mainThreadCalls += 1 }
+            return failingReads.contains(key)
+        }
+        if fails { throw Failure() }
+        return try base.read(key)
+    }
     func write(_ envelope: SidecarEnvelope, at key: SidecarKey) throws {
         if failsPhotoCommits {
             let before = try base.read(key)?.fields[ContactPhotoCells.profileCellID]
@@ -116,7 +152,10 @@ private final class CommitFailingSidecarStore: SidecarStoreProtocol, @unchecked 
         try base.write(envelope, at: key)
     }
     func delete(_ key: SidecarKey) throws { try base.delete(key) }
-    func allKeys() throws -> [SidecarKey] { try base.allKeys() }
+    func allKeys() throws -> [SidecarKey] {
+        if failsListing { throw Failure() }
+        return try base.allKeys()
+    }
     func downloadStatus(_ key: SidecarKey) -> SidecarDownloadStatus { base.downloadStatus(key) }
     func requestDownload(_ key: SidecarKey) throws { try base.requestDownload(key) }
     func writeBlob(_ data: Data, blobId: String, for key: SidecarKey) throws {
@@ -130,7 +169,8 @@ private final class CommitFailingSidecarStore: SidecarStoreProtocol, @unchecked 
     func blobIds(for key: SidecarKey) throws -> [String] { try base.blobIds(for: key) }
     func pendingBlobIds(for key: SidecarKey) throws -> [String] { try base.pendingBlobIds(for: key) }
     func blobPresence(blobId: String, for key: SidecarKey) throws -> SidecarBlobPresence {
-        try base.blobPresence(blobId: blobId, for: key)
+        if Thread.isMainThread { lock.withLock { mainThreadCalls += 1 } }
+        return try base.blobPresence(blobId: blobId, for: key)
     }
 }
 
@@ -138,6 +178,8 @@ private final class CommitFailingSidecarStore: SidecarStoreProtocol, @unchecked 
 private final class Fixture {
     static let localID = "ada"
     static let guessWhoID = "33333333-3333-4333-8333-333333333333"
+    static let otherLocalID = "grace"
+    static let otherGuessWhoID = "44444444-4444-4444-8444-444444444444"
 
     let contacts: PhotoFaultContactStore
     let ubiquity = FakeUbiquityProvider()
@@ -149,15 +191,24 @@ private final class Fixture {
     let defaults: UserDefaults
     let onDisk: Bool
     let key = SidecarKey(kind: .contact, id: Fixture.guessWhoID)
+    /// The second contact's, when the fixture has one.
+    let otherKey = SidecarKey(kind: .contact, id: Fixture.otherGuessWhoID)
 
     var id: ContactID { repo.contact(localID: Self.localID)!.contactID }
+    var otherID: ContactID { repo.contact(localID: Self.otherLocalID)!.contactID }
 
-    init(onDisk: Bool, contactsPhoto: Data? = nil) async throws {
+    init(onDisk: Bool, contactsPhoto: Data? = nil, secondContact: Bool = false) async throws {
         self.onDisk = onDisk
         root = FileManager.default.temporaryDirectory.appendingPathComponent("photo-library-\(UUID().uuidString)")
-        let contacts = PhotoFaultContactStore(contacts: [Contact(localID: Self.localID, givenName: "Ada", urlAddresses: [
+        var people = [Contact(localID: Self.localID, givenName: "Ada", urlAddresses: [
             LabeledValue(label: "GuessWho", value: SidecarKey.guessWhoContactURLPrefix + Self.guessWhoID),
-        ])])
+        ])]
+        if secondContact {
+            people.append(Contact(localID: Self.otherLocalID, givenName: "Grace", urlAddresses: [
+                LabeledValue(label: "GuessWho", value: SidecarKey.guessWhoContactURLPrefix + Self.otherGuessWhoID),
+            ]))
+        }
+        let contacts = PhotoFaultContactStore(contacts: people)
         if let contactsPhoto { await contacts.seedPhoto(contactsPhoto, for: Self.localID) }
         self.contacts = contacts
         let base: SidecarStoreProtocol = onDisk
@@ -1646,6 +1697,158 @@ struct ContactPhotoLibraryTests {
         }
 
         #expect(try await fixture.deliverChange())
+    }
+
+    // MARK: - Checking for stale photos without blocking the main thread
+
+    /// Every write makes the watcher deliver the whole contacts folder. The corpus walk
+    /// already reads each contact for that, so checking loaded photos reads none again,
+    /// and nothing is read on the main thread.
+    @Test(arguments: [false, true]) func aCoarseDeliveryReadsEachContactOnceOffTheMainThread(onDisk: Bool) async throws {
+        let fixture = try await Fixture(onDisk: onDisk, secondContact: true)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA)
+        try await fixture.repo.setContactPhoto(for: fixture.otherID, imageData: photoB)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.otherID, kind: .thumbnail)
+        try await tick()
+        try fixture.sync.storeContactPhoto(at: fixture.key, data: photoC, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        let coarse = SidecarChangeSet(changedKeys: nil, changedKinds: [.contact])
+        fixture.store.resetCounts()
+
+        #expect(try await fixture.deliverChange(coarse))
+
+        #expect(fixture.store.readCount(of: fixture.key) == 1, "only the corpus walk reads it")
+        #expect(fixture.store.readCount(of: fixture.otherKey) == 1, "only the corpus walk reads it")
+        #expect(fixture.store.mainThreadCallCount == 0)
+    }
+
+    @Test func aCoarseDeliveryFindsANewPointerAndANewStampOnTheSamePointer() async throws {
+        let fixture = try await Fixture(onDisk: false)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA, crop: cropA)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        let coarse = SidecarChangeSet(changedKeys: nil, changedKinds: [.contact])
+        #expect(try await !fixture.deliverChange(coarse), "nothing has changed yet")
+
+        // Choosing the same photo again: an identical pointer with a later stamp.
+        try await tick()
+        let before = try #require(try fixture.sync.currentContactPhotoCell(at: fixture.key))
+        try fixture.sync.setCurrentContactPhoto(at: fixture.key, blobID: before.pointer.blobId,
+                                                systemPhotoDigest: before.pointer.systemPhotoDigest)
+        let after = try #require(try fixture.sync.currentContactPhotoCell(at: fixture.key))
+        #expect(after.pointer == before.pointer)
+        #expect(after.modifiedAt != before.modifiedAt)
+        #expect(try await fixture.deliverChange(coarse))
+
+        // A different photo: a new pointer.
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        #expect(try await !fixture.deliverChange(coarse))
+        try await tick()
+        try fixture.sync.storeContactPhoto(at: fixture.key, data: photoB, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        #expect(try await fixture.deliverChange(coarse))
+    }
+
+    /// One file that can't be read, or hasn't downloaded, marks only its own photo stale.
+    @Test func aCoarseDeliveryCountsAnUnreadableContactAgainstItAlone() async throws {
+        let fixture = try await Fixture(onDisk: false, secondContact: true)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA)
+        try await fixture.repo.setContactPhoto(for: fixture.otherID, imageData: photoB)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.otherID, kind: .thumbnail)
+        let coarse = SidecarChangeSet(changedKeys: nil, changedKinds: [.contact])
+        #expect(try await !fixture.deliverChange(coarse), "nothing has changed yet")
+
+        // Only the other contact's file fails, and Ada's photo hasn't changed.
+        fixture.store.failingEnvelopeReads = [fixture.otherKey]
+        #expect(try await fixture.deliverChange(coarse), "a failed read doesn't certify the cached photo")
+
+        // Ada's entry is still tracked, so a change to it is still found.
+        fixture.store.failingEnvelopeReads = []
+        try await tick()
+        try fixture.sync.storeContactPhoto(at: fixture.key, data: photoC, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        #expect(try await fixture.deliverChange(coarse))
+        #expect(try await !fixture.deliverChange(coarse))
+    }
+
+    /// When the walk fails as a whole, each loaded contact is read on its own instead,
+    /// still off the main thread.
+    @Test func aCoarseDeliveryWhoseWalkFailsReadsEachLoadedContactOffTheMainThread() async throws {
+        let fixture = try await Fixture(onDisk: false, secondContact: true)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA)
+        try await fixture.repo.setContactPhoto(for: fixture.otherID, imageData: photoB)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        let coarse = SidecarChangeSet(changedKeys: nil, changedKinds: [.contact])
+        fixture.store.failsListing = true
+        #expect(try await !fixture.deliverChange(coarse), "nothing has changed yet")
+
+        try await tick()
+        try fixture.sync.storeContactPhoto(at: fixture.key, data: photoC, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        fixture.store.resetCounts()
+        #expect(try await fixture.deliverChange(coarse))
+
+        #expect(fixture.store.readCount(of: fixture.key) == 1)
+        #expect(fixture.store.readCount(of: fixture.otherKey) == 0, "its photo was never loaded")
+        #expect(fixture.store.mainThreadCallCount == 0)
+    }
+
+    /// The whole-folder form of `aMissingFileStopsInvalidatingUntilItArrives`: the walk
+    /// has the pointer, and only the file's arrival needs checking, off the main thread.
+    @Test(arguments: [false, true]) func aCoarseDeliveryFindsAMissingFileThatArrived(onDisk: Bool) async throws {
+        let fixture = try await Fixture(onDisk: onDisk)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA, crop: cropA)
+        let blobID = try #require(try fixture.store.blobIds(for: fixture.key).first)
+        try fixture.store.deleteBlob(blobId: blobID, for: fixture.key)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        let coarse = SidecarChangeSet(changedKeys: nil, changedKinds: [.contact])
+
+        #expect(try await !fixture.deliverChange(coarse))
+        #expect(try await !fixture.deliverChange(coarse))
+
+        try fixture.store.writeBlob(photoA, blobId: blobID, for: fixture.key)
+        fixture.store.resetCounts()
+
+        #expect(try await fixture.deliverChange(coarse))
+        #expect(fixture.store.readCount(of: fixture.key) == 1, "only the corpus walk reads it")
+        #expect(fixture.store.mainThreadCallCount == 0)
+        let shown = try #require(try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail))
+        #expect(shown.crop == cropA)
+        #expect(try await !fixture.deliverChange(coarse))
+    }
+
+    /// A delivery naming its keys reads only the loaded contacts it names, off the main
+    /// thread, and leaves every other loaded photo's change for its own delivery.
+    @Test func anExactDeliveryReadsOnlyTheNamedContactsOffTheMainThread() async throws {
+        let fixture = try await Fixture(onDisk: false, secondContact: true)
+        defer { fixture.cleanUp() }
+        try await fixture.repo.setContactPhoto(for: fixture.id, imageData: photoA)
+        try await fixture.repo.setContactPhoto(for: fixture.otherID, imageData: photoB)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.otherID, kind: .thumbnail)
+        try await tick()
+        try fixture.sync.storeContactPhoto(at: fixture.key, data: photoC, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        try fixture.sync.storeContactPhoto(at: fixture.otherKey, data: photoA, crop: .existingOrNone, makeCurrent: true,
+                                           systemPhotoDigest: nil)
+        fixture.store.resetCounts()
+
+        #expect(try await fixture.deliverChange(SidecarChangeSet(changedKeys: [fixture.key])))
+        #expect(fixture.store.readCount(of: fixture.otherKey) == 0, "it wasn't named")
+        #expect(fixture.store.mainThreadCallCount == 0)
+
+        #expect(try await fixture.deliverChange(SidecarChangeSet(changedKeys: [fixture.otherKey])))
+
+        // Once both are read again, nothing is stale.
+        _ = try await fixture.repo.contactPhotoData(for: fixture.id, kind: .thumbnail)
+        _ = try await fixture.repo.contactPhotoData(for: fixture.otherID, kind: .thumbnail)
+        #expect(try await !fixture.deliverChange(SidecarChangeSet(changedKeys: [fixture.key, fixture.otherKey])))
     }
 
     // MARK: - A file that isn't here
