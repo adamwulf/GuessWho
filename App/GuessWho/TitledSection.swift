@@ -44,7 +44,9 @@ struct TitledSection<Content: View, Footer: View>: View {
 
     var body: some View {
         if titlesAsRows {
-            Section {
+            // A `FooterSection` so the footer, too, follows the list's
+            // `\.sectionFootersAsRows`.
+            FooterSection {
                 SectionTitleRow(title: title)
                 content
             } footer: {
@@ -64,7 +66,8 @@ struct TitledSection<Content: View, Footer: View>: View {
 
 extension TitledSection where Footer == EmptyView {
     /// A titled section with no footer. An `EmptyView` footer adds no footer
-    /// space: the layout is the same as a `Section` declared without one.
+    /// space, and no row when footers are drawn as rows: the layout is the
+    /// same as a `Section` declared without one.
     init(_ title: String, @ViewBuilder content: () -> Content) {
         self.init(title, content: content, footer: { EmptyView() })
     }

@@ -51,12 +51,18 @@ struct FooterSection<Content: View, Footer: View>: View {
 }
 
 /// Places a footer that is drawn as a row on the same pixels the `.inset`
-/// list draws the footer: the same text position under the section, with no
-/// separator and no row background. Measured against the `.inset` list's
-/// footer in the iPad idiom, which the Catalyst app uses.
+/// list draws the footer: the same text style and position under the
+/// section, with no separator and no row background. Measured against the
+/// `.inset` list's footer in the iPad idiom, which the Catalyst app uses.
 private struct SectionFooterRow: ViewModifier {
     func body(content: Content) -> some View {
         content
+            // The list's footer text style, which a row does not get on its
+            // own. Footer lines sit closer together than a row's footnote
+            // text, hence the tight leading. A footer that sets its own font
+            // or color (the "more…" link) keeps it.
+            .font(.footnote.leading(.tight))
+            .foregroundStyle(.secondary)
             // The list's minimum row height (52 points in the iPad idiom) is
             // taller than a one-line footer (42). Keep the text at the top of
             // the row, where the footer draws it, so the extra 10 points
