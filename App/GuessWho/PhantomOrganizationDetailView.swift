@@ -75,7 +75,7 @@ struct PhantomOrganizationDetailView: View {
                     .listRowBackground(Color.clear)
             }
 
-            Section {
+            FooterSection {
                 createCardRow(name: name)
                     .centeredRowContent()
             } footer: {
@@ -109,6 +109,8 @@ struct PhantomOrganizationDetailView: View {
             // `.inset` pins section headers, and a pinned header can leave the
             // top scroll-edge blur over most of the pane (see TitledSection).
             .environment(\.sectionTitlesAsRows, true)
+            // `.inset` also pins section footers (see FooterSection).
+            .environment(\.sectionFootersAsRows, true)
         #else
         list.listStyle(.insetGrouped)
         #endif

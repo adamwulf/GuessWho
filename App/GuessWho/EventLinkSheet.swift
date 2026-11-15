@@ -150,7 +150,7 @@ struct EventLinkSheet: View {
             // Link-mode picker exposes a note field at the top so users can
             // type once, then tap a row — preserves intent across dismissal.
             if case .link = mode {
-                Section("Note") {
+                TitledSection("Note") {
                     TextField("Optional note", text: $pickedRowNote, axis: .vertical)
                 }
             }
@@ -169,7 +169,7 @@ struct EventLinkSheet: View {
             // the search pool). Rows show their date — unlike the day groups
             // below, this section spans arbitrary days.
             if case .link = mode, !isSearching, !recentlyLinked.isEmpty {
-                Section("Recently Linked") {
+                TitledSection("Recently Linked") {
                     ForEach(recentlyLinked, id: \.id) { event in
                         Button { Task { await pick(event) } } label: { eventRow(event, showsDate: true) }
                             .buttonStyle(.plain)
@@ -194,7 +194,7 @@ struct EventLinkSheet: View {
                 emptySection
             } else {
                 ForEach(groups, id: \.day) { group in
-                    Section(header: Text(sectionTitle(for: group.day))) {
+                    TitledSection(sectionTitle(for: group.day)) {
                         ForEach(group.events, id: \.id) { event in
                             Button { Task { await pick(event) } } label: { eventRow(event) }
                                 .buttonStyle(.plain)
@@ -221,6 +221,12 @@ struct EventLinkSheet: View {
                 }
             }
         }
+        #if targetEnvironment(macCatalyst)
+        // On Catalyst this list's style pins section headers, and a pinned
+        // header can leave the top scroll-edge blur over most of the sheet
+        // (see TitledSection).
+        .environment(\.sectionTitlesAsRows, true)
+        #endif
         .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search events")
         .refreshable { await loadOlderMonth() }
         // First non-empty search term backfills the pool with ±5 years of

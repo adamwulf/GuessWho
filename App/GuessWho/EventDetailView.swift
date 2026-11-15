@@ -1072,7 +1072,7 @@ struct ContactPickerSheet: View {
                 // at least one row is selected, so the picker stays a single
                 // scrolling surface (no separate confirm screen).
                 if !selections.isEmpty {
-                    Section("Note") {
+                    TitledSection("Note") {
                         // Frozen while submitting: the note is snapshotted at
                         // Add, so a late edit could not change what is written.
                         TextField("Optional note", text: $note, axis: .vertical)
@@ -1086,7 +1086,7 @@ struct ContactPickerSheet: View {
                         }
                     }
                 }
-                Section(kind == .organization ? "Organizations" : "Contacts") {
+                TitledSection(kind == .organization ? "Organizations" : "Contacts") {
                     if filteredContacts.isEmpty {
                         Text(kind == .organization ? "No organizations." : "No contacts.")
                             .foregroundStyle(.secondary)
@@ -1111,6 +1111,12 @@ struct ContactPickerSheet: View {
                     }
                 }
             }
+            #if targetEnvironment(macCatalyst)
+            // On Catalyst this list's style pins section headers, and a pinned
+            // header can leave the top scroll-edge blur over most of the sheet
+            // (see TitledSection).
+            .environment(\.sectionTitlesAsRows, true)
+            #endif
             .searchable(
                 text: $query,
                 prompt: kind == .organization ? "Search organizations" : "Search contacts"
