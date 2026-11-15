@@ -328,6 +328,18 @@ list and the reads before a write don't count as loading: they'd hide a change f
 fires, and the next read adds it back, so a new photo consumer must re-read on the post or
 that contact's later changes go unnoticed.
 
+This check never reads on the main thread. Every write makes the watcher deliver the whole
+contacts folder, and the full refresh that follows already reads every contact in
+`contactReloadProjection()`. That walk also records each contact's current `profilePhoto`
+cell, picked by `ContactPhotoCells.current(in:)` (the rule `currentContactPhotoCell(at:)`
+uses too), and the loaded entries are compared against it, so no contact is read twice.
+Only an entry whose file was missing checks whether the file has arrived. A contact the
+walk couldn't read, or that hasn't downloaded, counts as changed, and only that one. A
+delivery naming exact contacts reads only the loaded ones it names, and a walk that fails
+as a whole falls back to reading each loaded contact. Either way, the reads and the
+comparison run in a detached task. A pass that a newer delivery supersedes posts nothing
+and leaves its entries for that delivery to find.
+
 ## Verification
 
 `ContactPhotoLibraryTests` runs on both the in-memory store and
@@ -335,7 +347,9 @@ that contact's later changes go unnoticed.
 adding, choosing, removing, and deleting; a photo only Contacts holds and an external
 change; dedup; a crop edit writing no new file; existing data with no migration;
 merging two changes to the current photo; failed Contacts and storage writes; an
-unreadable older file; a file still downloading; and no storage.
+unreadable older file; a file still downloading; no storage; and telling photo consumers
+about a change, with read counts showing a whole-folder delivery reads each contact once
+and nothing on the main thread.
 `IdentityMergePhotoFileTests` covers the files an identity merge moves.
 `ContactPhotoCropTests` covers landscape/portrait fit, pan limits, minimum zoom,
 resolution independence, invalid rectangles, and JSON round trips.
