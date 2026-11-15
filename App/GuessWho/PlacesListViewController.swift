@@ -154,7 +154,7 @@ final class PlacesListViewController: UIViewController {
     // MARK: - Table view
 
     private func configureTableView() {
-        tableView = UITableView(frame: .zero, style: .plain)
+        tableView = NonFloatingHeaderTableView(frame: .zero, style: .plain)
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.delegate = self
         tableView.rowHeight = UITableView.automaticDimension

@@ -339,7 +339,7 @@ final class DepartmentMembersListViewController: UIViewController {
     // MARK: - Table view
 
     private func configureTableView() {
-        tableView = UITableView(frame: .zero, style: .plain)
+        tableView = NonFloatingHeaderTableView(frame: .zero, style: .plain)
         ContactMultiSelectionSupport.configure(tableView)
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.delegate = self
