@@ -396,6 +396,63 @@ struct StartupLoadBatchingTests {
         #expect(repository.people.map(\.localID) == ["zoe", "amy"])
     }
 
+    // MARK: - List sort with precomputed keys
+
+    @Test
+    func precomputedSortKeysGiveTheSameOrderAsTheOldComparator() async throws {
+        var rng = SystemRandomNumberGenerator()
+        let given = ["Ada", "ada", "Émile", "Zoë", "", "Bob", "Chen"]
+        let family = ["Smith", "smith", "Ångström", "", "O'Brien", "Zhang"]
+        let orgs = ["", "Acme", "Zenith Labs"]
+        var stamps: [String: Date] = [:]
+        let contacts = (0..<80).map { n -> Contact in
+            let uuid = String(format: "aaaaaaaa-0000-0000-0000-%012d", n)
+            if Bool.random(using: &rng) {
+                // A few share a timestamp, so the name tie-break runs too.
+                stamps[uuid] = Date(timeIntervalSince1970: Double(Int.random(in: 0..<10, using: &rng)) * 3600)
+            }
+            return Contact(
+                localID: "c\(n)",
+                givenName: given.randomElement(using: &rng)!,
+                familyName: family.randomElement(using: &rng)!,
+                nickname: n % 7 == 0 ? "Nick" : "",
+                organizationName: orgs.randomElement(using: &rng)!,
+                urlAddresses: [LabeledValue(label: "g", value: "\(SidecarKey.guessWhoContactURLPrefix)\(uuid)")]
+            )
+        }
+        let store = InMemoryContactStore(contacts: contacts)
+        let sync = GuessWhoSync(
+            contacts: store, events: InMemoryEventStore(), sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        for (uuid, date) in stamps {
+            try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: uuid), now: date)
+        }
+        let repository = ContactsRepository(contacts: store, sync: sync, notificationCenter: NotificationCenter())
+        await repository.reload()
+
+        func oldNameOrdered(_ lhs: Contact, _ rhs: Contact, _ key: KeyPath<Contact, String>) -> Bool {
+            let primary = lhs[keyPath: key].localizedCaseInsensitiveCompare(rhs[keyPath: key])
+            if primary != .orderedSame { return primary == .orderedAscending }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+        func viewed(_ contact: Contact) -> Date {
+            SidecarKey.forContact(contact).flatMap { stamps[$0.id] } ?? .distantPast
+        }
+        let input = repository.contacts.filter { $0.contactType == .person }
+
+        repository.sortOrder = .lastFirst
+        #expect(repository.people.map(\.localID)
+            == input.sorted { oldNameOrdered($0, $1, \.lastNameSortKey) }.map(\.localID))
+        repository.sortOrder = .firstLast
+        #expect(repository.people.map(\.localID)
+            == input.sorted { oldNameOrdered($0, $1, \.firstNameSortKey) }.map(\.localID))
+        repository.sortOrder = .lastViewed
+        #expect(repository.people.map(\.localID) == input.sorted { lhs, rhs in
+            let lt = viewed(lhs), rt = viewed(rhs)
+            if lt != rt { return lt > rt }
+            return oldNameOrdered(lhs, rhs, \.lastNameSortKey)
+        }.map(\.localID))
+    }
+
     // MARK: - Helpers
 
     private func post(_ changeSet: ContactChangeSet, to repository: ContactsRepository, on center: NotificationCenter) async {

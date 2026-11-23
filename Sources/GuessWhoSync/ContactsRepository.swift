@@ -6170,33 +6170,47 @@ public final class ContactsRepository: NSObject {
     /// and phantoms interleave by the same rules (a phantom has no timestamp, so
     /// under a time order it sorts to the end, exactly like an unstamped record).
     private func sorted<T>(_ items: [T], keyContact: (T) -> Contact) -> [T] {
-        switch sortOrder {
-        case .lastFirst:
-            return items.sorted { lhs, rhs in
-                nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.lastNameSortKey)
-            }
-        case .firstLast:
-            return items.sorted { lhs, rhs in
-                nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.firstNameSortKey)
-            }
-        case .created, .lastModified, .lastInteracted, .lastViewed:
-            let kind = sortOrder.timestampKind ?? .modified
-            return items.sorted { lhs, rhs in
-                let lt = timestamp(kind, for: keyContact(lhs)) ?? .distantPast
-                let rt = timestamp(kind, for: keyContact(rhs)) ?? .distantPast
-                if lt != rt { return lt > rt }   // DESC: most recent first
-                // Stable tie-break for equal (incl. both-nil) timestamps.
-                return nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.lastNameSortKey)
-            }
+        // Every key is computed once per item, not twice per comparison: the
+        // computed sort keys trim and join strings, and a time order's
+        // timestamp lookup parses the contact's URLs. The comparisons are
+        // the same ones on the same values, so the order is unchanged.
+        let primaryKey: KeyPath<Contact, String> = sortOrder == .firstLast ? \.firstNameSortKey : \.lastNameSortKey
+        let kind = sortOrder.timestampKind
+        let keyed = items.map { item -> SortKeys<T> in
+            let contact = keyContact(item)
+            return SortKeys(
+                item: item,
+                primary: contact[keyPath: primaryKey],
+                display: contact.displayName,
+                timestamp: kind.map { timestamp($0, for: contact) ?? .distantPast }
+            )
         }
+        return keyed.sorted { lhs, rhs in
+            if let lt = lhs.timestamp, let rt = rhs.timestamp, lt != rt {
+                return lt > rt   // DESC: most recent first
+            }
+            // Name orders, and the tie-break for equal (incl. both-nil)
+            // timestamps, which always uses the last-name key.
+            return Self.nameOrdered(lhs, rhs)
+        }.map(\.item)
     }
 
-    /// Shared alphabetical comparator: compare `primaryKey` case-insensitively,
-    /// breaking ties on `displayName`. Returns true when `lhs` sorts before `rhs`.
-    private func nameOrdered(_ lhs: Contact, _ rhs: Contact, primaryKey: KeyPath<Contact, String>) -> Bool {
-        let primary = lhs[keyPath: primaryKey].localizedCaseInsensitiveCompare(rhs[keyPath: primaryKey])
+    /// One item's precomputed sort keys; see `sorted(_:keyContact:)`.
+    private struct SortKeys<T> {
+        let item: T
+        let primary: String
+        let display: String
+        /// Nil for name orders.
+        let timestamp: Date?
+    }
+
+    /// Shared alphabetical comparator: compare the primary key
+    /// case-insensitively, breaking ties on `displayName`. Returns true when
+    /// `lhs` sorts before `rhs`.
+    private static func nameOrdered<T>(_ lhs: SortKeys<T>, _ rhs: SortKeys<T>) -> Bool {
+        let primary = lhs.primary.localizedCaseInsensitiveCompare(rhs.primary)
         if primary != .orderedSame { return primary == .orderedAscending }
-        return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
     }
 
     /// The cached timestamp `kind` for `contact`, or nil when the contact is
