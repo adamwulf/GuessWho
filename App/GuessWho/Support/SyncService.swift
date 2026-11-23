@@ -65,6 +65,11 @@ final class SyncService {
     // package type; the same-named app-side view-model lives outside this file
     // and never collides here.
     private let favoritesStore: FavoritesStore?
+    // The device-local People list cache handed to the contacts repository
+    // (docs/research/contacts-startup-cache.md). Production only: the
+    // designated initializer used by tests and sample data leaves it nil, so
+    // those repositories load exactly as before.
+    private let contactListCache: ContactListCache?
 
     // Known v1 limitation: sidecarLocation and sync are resolved once in init()
     // and never refreshed. If the app launches with iCloud Drive offline and the
@@ -86,7 +91,8 @@ final class SyncService {
             eventsAdapter: EKEventStoreAdapter(),
             sidecarLocation: Self.resolveSidecarLocation(),
             deviceID: Self.stableDeviceID(),
-            contactCursorURL: Self.contactCursorURL()
+            contactCursorURL: Self.contactCursorURL(),
+            contactListCache: ContactListCache(directory: Self.contactListCacheDirectory())
         )
     }
 
@@ -101,10 +107,12 @@ final class SyncService {
         eventsAdapter: EventStoreProtocol,
         sidecarLocation location: SidecarLocation,
         deviceID id: String,
-        contactCursorURL: URL
+        contactCursorURL: URL,
+        contactListCache: ContactListCache? = nil
     ) {
         self.contactsAdapter = contactsAdapter
         self.eventsAdapter = eventsAdapter
+        self.contactListCache = contactListCache
         // Device-local persistence for the contact change-history cursor,
         // handed to GuessWhoSync so its watcher can advance it.
         let cursorStore = ContactSyncCursorStore(url: contactCursorURL)
@@ -1015,7 +1023,8 @@ final class SyncService {
             contacts: contactsAdapter,
             sync: sync,
             favorites: favoritesStore,
-            notificationCenter: notificationCenter
+            notificationCenter: notificationCenter,
+            listCache: contactListCache
         )
     }
 
@@ -1328,6 +1337,23 @@ final class SyncService {
     /// a lost cursor just forces one safe full reload.
     private static func contactCursorURL() -> URL {
         deviceLocalSyncDirectory().appendingPathComponent("contacts-change-cursor")
+    }
+
+    /// Device-local directory for the People list startup cache: the app's own
+    /// container (never the App Group, which other processes share, and never
+    /// the sidecar root, which syncs). `ContactListCache` creates it with
+    /// complete file protection and excludes it from backup. Its own folder,
+    /// not `GuessWhoSync/`, so a wipe can't touch the change cursor or device
+    /// id. See docs/research/contacts-startup-cache.md.
+    private static func contactListCacheDirectory() -> URL {
+        let fm = FileManager.default
+        let base = (try? fm.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )) ?? fm.temporaryDirectory
+        return base.appendingPathComponent("GuessWhoDeviceCache", isDirectory: true)
     }
 
     /// Device-local file backing the stable device id, beside the change cursor.
