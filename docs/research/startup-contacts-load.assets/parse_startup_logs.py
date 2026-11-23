@@ -12,6 +12,8 @@ given runs. Metrics come from the app's own log lines:
 * `contacts reload phases` (sync.contact-reload): the reload's phases.
 * `bench list snapshot` (app.startup-bench): every People-list snapshot.
 * `bench visible thumbnails ready` / `bench photo load` (app.startup-bench).
+* `contact list cache launch` (sync.contact-list-cache): whether the launch
+  used the cached list, and its phase times.
 * `bench history experiment` (app.startup-bench, `--bench-history-experiments`):
   each change-history variant's times and counts.
 """
@@ -74,6 +76,12 @@ def parse_run(path):
                                number(fields.get("sinceProcessStartMs")))
         elif msg == "full contact fetch started":
             counts["full fetches"] += 1
+        elif msg == "contact list cache launch" and "count: cache launch used" not in metrics:
+            # Builds with the startup cache: the launch's outcome and phases.
+            metrics["count: cache launch used"] = 1 if fields.get("outcome") == "used" else 0
+            for key, value in fields.items():
+                if key.endswith("Ms") and number(value) is not None:
+                    metrics[f"cache launch: {key}"] = number(value)
         elif msg == "full contact enumeration" and "enum: totalMs" not in metrics:
             for key in ("contacts", "totalMs", "storeMs", "mapMs"):
                 metrics[f"enum: {key}"] = number(fields.get(key))
