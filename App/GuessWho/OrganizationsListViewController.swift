@@ -131,6 +131,7 @@ final class OrganizationsListViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         applyPendingSelection()
+        recordFirstRowsIfVisible()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -486,7 +487,16 @@ final class OrganizationsListViewController: UIViewController {
             ])
         }
         #endif
-        guard rows > 0, viewIfLoaded?.window != nil else { return }
+        lastStartupSnapshot = (rows, buildMs, applyMs, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// See `ContactsListViewController.recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, buildMs: Double, applyMs: Double, cached: Bool)?
+
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.rows > 0, viewIfLoaded?.window != nil else { return }
+        let (rows, buildMs, applyMs, cached) = snapshot
         let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
         if !cached, !hasRecordedFirstLoadedFrame {
             hasRecordedFirstLoadedFrame = true

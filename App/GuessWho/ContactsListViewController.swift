@@ -154,6 +154,7 @@ final class ContactsListViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         applyPendingSelection()
+        recordFirstRowsIfVisible()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -582,7 +583,20 @@ final class ContactsListViewController: UIViewController {
             ])
         }
         #endif
-        guard rows > 0, viewIfLoaded?.window != nil else { return }
+        lastStartupSnapshot = (rows, buildMs, applyMs, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// The last applied snapshot's figures, for `recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, buildMs: Double, applyMs: Double, cached: Bool)?
+
+    /// Records the first-rows milestones once rows are applied AND the list is
+    /// in a window, whichever comes last: the launch cache's rows can be
+    /// applied while the list is still being built, before it has a window, so
+    /// this also runs from `viewDidLayoutSubviews`.
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.rows > 0, viewIfLoaded?.window != nil else { return }
+        let (rows, buildMs, applyMs, cached) = snapshot
         let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
         if !cached, !hasRecordedFirstLoadedFrame {
             hasRecordedFirstLoadedFrame = true

@@ -142,6 +142,13 @@ final class FavoritesListViewController: UIViewController {
         deselectSelectedTableRowOnNavigationReturn(in: tableView, animated: animated)
     }
 
+    /// Rows applied before the list had a window (the launch cache's) are
+    /// recorded once it does.
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        recordFirstRowsIfVisible()
+    }
+
     // MARK: - Table view
 
     private func configureTableView() {
@@ -389,7 +396,19 @@ final class FavoritesListViewController: UIViewController {
             ])
         }
         #endif
-        guard viewIfLoaded?.window != nil, resolved > 0, resolved == contactItems.count else { return }
+        lastStartupSnapshot = (items.count, resolved == contactItems.count ? resolved : 0, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// The last applied snapshot's figures; `resolvedContacts` is zero while
+    /// any contact favorite is unresolved. See
+    /// `ContactsListViewController.recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, resolvedContacts: Int, cached: Bool)?
+
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.resolvedContacts > 0,
+              viewIfLoaded?.window != nil else { return }
+        let (rows, resolved, cached) = snapshot
         let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
         if !cached, !hasRecordedFirstLoadedFrame {
             hasRecordedFirstLoadedFrame = true
@@ -402,7 +421,7 @@ final class FavoritesListViewController: UIViewController {
         guard !hasRecordedFirstPopulatedFrame else { return }
         hasRecordedFirstPopulatedFrame = true
         StartupMilestone.record("favorites_list_first_snapshot", [
-            "rows": "\(items.count)",
+            "rows": "\(rows)",
             "contactRows": "\(resolved)",
             "cached": "\(cached)",
             "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
