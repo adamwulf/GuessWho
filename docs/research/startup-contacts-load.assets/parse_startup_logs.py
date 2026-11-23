@@ -12,6 +12,8 @@ given runs. Metrics come from the app's own log lines:
 * `contacts reload phases` (sync.contact-reload): the reload's phases.
 * `bench list snapshot` (app.startup-bench): every People-list snapshot.
 * `bench visible thumbnails ready` / `bench photo load` (app.startup-bench).
+* `bench history experiment` (app.startup-bench, `--bench-history-experiments`):
+  each change-history variant's times and counts.
 """
 import re
 import statistics
@@ -105,6 +107,11 @@ def parse_run(path):
             variant = fields.get("variant")
             metrics[f"fetch experiment: {variant} medianMs"] = number(fields.get("medianMs"))
             metrics[f"fetch experiment: {variant} contacts"] = number(fields.get("contacts"))
+        elif msg == "bench history experiment":
+            variant = fields.get("variant")
+            for key in ("medianMs", "minMs", "firstMs", "events", "updates", "drops", "contacts", "saved"):
+                if key in fields:
+                    metrics[f"history experiment: {variant} {key}"] = number(fields.get(key))
         elif msg == "bench photo load":
             kind = fields.get("kind")
             for key in ("medianFetchMs", "maxFetchMs", "medianDecodeMs", "maxDecodeMs",

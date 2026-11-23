@@ -402,6 +402,7 @@ enum StartupBenchmark {
             if isFetchExperimentRun {
                 await runFetchExperiments()
             }
+            if isHistoryExperimentRun { await runHistoryExperiments() }
             finish("complete")
         }
     }
@@ -424,7 +425,7 @@ enum StartupBenchmark {
     static func armTimeout() {
         guard isStartupBenchRun else { return }
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(isFetchExperimentRun ? 120 : 45))
+            try? await Task.sleep(for: .seconds(isFetchExperimentRun || isHistoryExperimentRun ? 120 : 45))
             finish("timeout")
         }
     }
