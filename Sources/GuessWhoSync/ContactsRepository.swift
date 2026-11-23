@@ -674,6 +674,10 @@ public final class ContactsRepository: NSObject {
             launchPaint?.cancel()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
+            // The real rows from here on, not only once this reload publishes
+            // (after the sidecar walk): a list re-rendering on the new
+            // `contacts` must not read the cached rows instead.
+            listCacheState.provisional = nil
             setContacts(fetched.contacts)
             historyToken = fetched.historyToken
             clock.lap("indexMs")
@@ -682,6 +686,7 @@ public final class ContactsRepository: NSObject {
         } catch {
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
+            listCacheState.provisional = nil
             setContacts([])
             recordFailure("Contacts fetch failed", error)
             fetchFailure = "Contacts fetch failed: \(error.localizedDescription)"
@@ -917,10 +922,13 @@ public final class ContactsRepository: NSObject {
                     report: ReloadWalkReport(earlyWalk: "superseded"))
             }
         }
-        return Task.detached(priority: .userInitiated) {
+        return Task.detached(priority: .userInitiated) { [weak self] in
             guard await store.contactsAuthorizationStatus() == .authorized else { return }
             do {
                 _ = try await store.fetchAllWithHistoryToken()
+                // The launch reload takes this result as soon as it asks, so a
+                // cached paint after this point would only delay it.
+                await self?.noteLaunchFetchLanded()
             } catch {
                 // The reload's own fetch reports and records the failure.
                 log.notice("launch contacts prefetch failed", metadata: error.logMetadata())
@@ -960,9 +968,10 @@ public final class ContactsRepository: NSObject {
         contactGeneration: Int
     ) async {
         let proof = await launch.value
-        // Too late: the fetch returned first. Its snapshot save sets the seed
-        // permission instead.
-        guard !Task.isCancelled else { return }
+        // Too late: the fetch returned first (or the launch prefetch's fetch
+        // already landed, which the reload takes at once). Its snapshot save
+        // sets the seed permission instead.
+        guard !Task.isCancelled, !listCacheState.launchFetchLanded else { return }
         listCacheState.seedWritesAllowed = proof.accessIsFull
         guard let rows = proof.rows else { return }
         // Only a time order (timestamps) or a Linked filter (links) changes
@@ -992,8 +1001,8 @@ public final class ContactsRepository: NSObject {
                 uniqueKeysWithValues: (links?.counts ?? [:]).map { ($0.key.id, $0.value) }
             )
         }
-        guard !Task.isCancelled, contactGeneration == contactReloadGeneration,
-              !hasCompletedInitialLoad else { return }
+        guard !Task.isCancelled, !listCacheState.launchFetchLanded,
+              contactGeneration == contactReloadGeneration, !hasCompletedInitialLoad else { return }
         listCacheState.provisional = ProvisionalContactList(rows)
         notificationCenter.post(name: .contactsRepositoryProvisionalListDidChange, object: self)
     }
@@ -1050,6 +1059,10 @@ public final class ContactsRepository: NSObject {
             listCache.pruneThumbnails(keepingKeys: Set(contacts.map { ContactID(contact: $0).effectiveID }))
             listCache.trimThumbnails()
         }
+    }
+
+    private func noteLaunchFetchLanded() {
+        listCacheState.launchFetchLanded = true
     }
 
     private func allowSeedWrites(_ allowed: Bool) {

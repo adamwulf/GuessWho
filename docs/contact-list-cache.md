@@ -35,8 +35,12 @@ and replaces the cached rows. Design, privacy review and measurements:
 - **The proof never delays the fetch.** Its Contacts reads go through the
   `listSnapshot…` protocol methods, which the adapter runs on their own queue
   and store, and the reload fetches without waiting for it. Cached rows paint
-  only before the fetch returns; a late proof paints nothing. Cache writes
-  after the fetch wait for the proof (`saveTail` starts with it).
+  only before the fetch returns, and not at all once the launch prefetch's
+  fetch has landed (the reload takes that result at once); a late proof paints
+  nothing. The cached rows are dropped the moment the fetch returns, before
+  the reload's sidecar walk and publish, so a list re-rendering on the new
+  `contacts` reads the real rows. Cache writes after the fetch wait for the
+  proof (`saveTail` starts with it).
 - **Change the format → bump `ContactListSnapshot.currentSchemaVersion`.** An
   old file is wiped, never migrated; the launch's own fetch rebuilds it.
 - **Full access only.** Limited, denied, restricted or undetermined access

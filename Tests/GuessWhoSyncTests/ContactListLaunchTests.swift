@@ -298,6 +298,68 @@ struct ContactListLaunchTests {
         #expect(third.provisional != nil)
     }
 
+    @Test("A proof ready only after the launch prefetch's fetch landed paints nothing",
+          .timeLimit(.minutes(1)))
+    func proofAfterTheLaunchFetchLandedPaintsNothing() async throws {
+        let world = await World()
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, sync: nil, notificationCenter: center,
+                                            listCache: world.cache)
+        var painted = false
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in painted = true }
+        defer { center.removeObserver(observer) }
+        await world.store.holdListSnapshotChanges()
+        // The prefetch's fetch finishes (before scene setup starts the reload,
+        // as on a cold launch) while the proof is still held.
+        await repository.prefetchForLaunch().value
+        // The reload's own fetch is held, as a device's main actor is busy
+        // when it would hand back the prefetch's result: only the landed
+        // fetch can stop the paint here.
+        await world.store.holdFullFetches()
+        await world.store.releaseListSnapshotChanges()
+        let reload = Task { await repository.reload() }
+        await repository.waitForLaunchPaintForTesting()
+        await world.store.releaseFullFetches()
+        await reload.value
+        #expect(!painted)
+        #expect(repository.contacts.count == Self.people.count)
+    }
+
+    @Test("Once the fetch returns, the lists read the real rows, not the cached ones",
+          .timeLimit(.minutes(1)))
+    func realRowsReplaceCachedRowsWhenTheFetchReturns() async throws {
+        let world = await World()
+        let sync = GuessWhoSync(contacts: world.store, events: InMemoryEventStore(),
+                                sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        _ = await launch(world, sync: sync)
+        let repository = ContactsRepository(contacts: world.store, sync: sync, notificationCenter: NotificationCenter(),
+                                            listCache: world.cache)
+        await world.store.holdFullFetches()
+        repository.prefetchForLaunch()
+        let reload = Task { await repository.reload() }
+        await repository.waitForLaunchPaintForTesting()
+        #expect(repository.isShowingProvisionalContacts)
+        // A contact added after the proof: only the real rows have it.
+        try await world.store.save(Self.person("D", "Dee", "Diaz"), author: "com.apple.Contacts")
+        // What a list re-rendering on the new `contacts` reads, while the
+        // reload is still finishing (its sidecar projection, its publish).
+        @MainActor final class Seen { var loaded = true; var names: [String] = [] }
+        let seen = Seen()
+        withObservationTracking { _ = repository.contacts } onChange: {
+            Task { @MainActor in
+                seen.loaded = repository.hasCompletedInitialLoad
+                seen.names = repository.peopleSectionIDs.flatMap(\.1)
+                    .compactMap { repository.listContact(id: $0)?.displayName }
+            }
+        }
+        await world.store.releaseFullFetches()
+        await reload.value
+        #expect(!seen.loaded)
+        #expect(seen.names == ["Ann Adams", "Bob Brown", "Cy Carter", "Dee Diaz"])
+    }
+
     @Test("A late proof's wipe lands before this launch's snapshot save, not after it",
           .timeLimit(.minutes(1)))
     func lateProofWipeComesBeforeTheSave() async throws {

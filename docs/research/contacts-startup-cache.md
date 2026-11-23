@@ -144,10 +144,13 @@ the prefetch's result when that flight already finished alone with no store
 change signalled since it began (the benchmark's cold launches showed the scene
 setup outlasting the whole fetch, and the reload then fetched a second time).
 The paint publishes the proved rows only if it gets there first: the fetch's
-return cancels it, so cached rows never appear once the real ones exist, and a
-proof that finishes after the fetch paints nothing. The fetch publishes as
-before and drops the provisional rows in the same main-actor turn, then saves a
-new snapshot off the main thread with the token read before that fetch. Every
+return cancels it, a finished launch prefetch (whose result the reload takes at
+once) skips it, so cached rows never appear once the real ones exist, and a
+proof that finishes after the fetch paints nothing. When the fetch returns, the
+reload drops the provisional rows before it sets `contacts`, so a list that
+re-renders before the reload publishes (after its sidecar walk) reads the real
+rows; the publish then posts as before. The reload saves a new snapshot off
+the main thread with the token read before that fetch. Every
 cache write after the fetch (that save, an access-loss wipe) waits for the
 proof, which may itself wipe the cache, so a wipe can never land on the new
 snapshot.
