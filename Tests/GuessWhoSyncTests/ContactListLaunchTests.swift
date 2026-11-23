@@ -463,18 +463,32 @@ struct ContactListLaunchTests {
 
     // MARK: - Seed thumbnails
 
-    @Test("A seed round-trips through the repository by contact identity")
+    @Test("A seed saved by contact identity is served to the next launch's cached paint only")
     func seedRoundTrip() async throws {
         let world = await World()
         let first = await launch(world)
         let id = try #require(first.final.flatMap(\.1).first)
-        #expect(await first.repository.listThumbnailSeed(for: id) == nil)
         first.repository.storeListThumbnailSeed(Data([1, 2, 3]), for: id)
         await first.repository.waitForListCacheWritesForTesting()
-        #expect(await first.repository.listThumbnailSeed(for: id) == Data([1, 2, 3]))
-        first.repository.removeListThumbnailSeed(for: id)
-        await first.repository.waitForListCacheWritesForTesting()
-        #expect(await first.repository.listThumbnailSeed(for: id) == nil)
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == Data([1, 2, 3]))
+        // Not served outside a cached paint: the live photo is the answer then.
+        #expect(first.repository.listThumbnailSeedNow(for: id) == nil)
+
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: center, listCache: world.cache)
+        var served: Data?
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated { served = repository.listThumbnailSeedNow(for: id) }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(served == Data([1, 2, 3]))
+
+        repository.removeListThumbnailSeed(for: id)
+        await repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == nil)
     }
 
     @Test("A launch drops the seeds of contacts that changed while closed")

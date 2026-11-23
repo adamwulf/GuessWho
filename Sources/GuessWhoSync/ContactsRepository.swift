@@ -945,7 +945,14 @@ public final class ContactsRepository: NSObject {
         contactGeneration: Int
     ) async {
         guard let rows = await launch.value else { return }
-        if let earlyWalk, let sync,
+        // Only a time order (timestamps) or a Linked filter (links) changes
+        // which rows show or where; otherwise the walk adds only the People and
+        // Organizations rows' "N links" captions, which then arrive with the
+        // full fetch. Favorites reads neither. Waiting costs the walk's whole
+        // run (~90 ms warm on the benchmark simulator, beside the fetch), so
+        // wait only when the paint would otherwise be wrong.
+        let paintNeedsWalk = sortOrder.isTimeOrder || peopleFilter == .linked || organizationsFilter == .linked
+        if paintNeedsWalk, let earlyWalk, let sync,
            let projection = await earlyWalk.projectionIfCurrent(sync: sync),
            generation == refreshGeneration {
             // The same values the reload installs after its fetch; installing
@@ -1022,14 +1029,15 @@ public final class ContactsRepository: NSObject {
         }
     }
 
-    /// The seed thumbnail an earlier launch saved for this row, or nil. Only
-    /// meant for painting a provisional row; the live photo replaces it.
-    public func listThumbnailSeed(for id: ContactID) async -> Data? {
-        guard let listCache else { return nil }
-        let key = id.effectiveID
-        return await Task.detached(priority: .userInitiated) {
-            listCache.thumbnailSeed(forKey: key)
-        }.value
+    /// The seed thumbnail an earlier launch saved for this row, or nil, read
+    /// on the caller's thread. Only while the cached rows show
+    /// (`isShowingProvisionalContacts`): then it is a ~5 KB file read for a
+    /// row being configured, so the row's photo paints in the same frame as
+    /// the row. Nothing writes the cache in that window, so the read never
+    /// waits on its lock behind a write. The live photo replaces the seed.
+    public func listThumbnailSeedNow(for id: ContactID) -> Data? {
+        guard let listCache, isShowingProvisionalContacts else { return nil }
+        return listCache.thumbnailSeed(forKey: id.effectiveID)
     }
 
     /// Remember `imageData` as this row's seed thumbnail for the next launch.

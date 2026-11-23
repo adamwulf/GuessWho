@@ -53,14 +53,16 @@ final class ContactPhotoLoader {
     var dropsStoredImagesForTesting = false
 
     /// Seed thumbnails from the launch cache (docs/research/contacts-startup-cache.md):
-    /// what a People row painted from the cached list shows until its live
-    /// photo loads. Loaded only while the repository shows that list. Each is
-    /// dropped when its contact's live thumbnail answers. `removeAll()` keeps
-    /// them through the one reload that replaces the cached list, so a row's
-    /// photo doesn't flash back to initials while its live load runs, and
-    /// drops them on any later data change.
+    /// what a row painted from the cached list shows until its live photo
+    /// loads. Read only while the repository shows that list. Each is dropped
+    /// when its contact's live thumbnail answers. `removeAll()` keeps them
+    /// through the one reload that replaces the cached list, so a row's photo
+    /// doesn't flash back to initials while its live load runs, and drops them
+    /// on any later data change.
     private var seedImages: [ContactID: UIImage] = [:]
-    private var seedLoads: [ContactID: Task<UIImage?, Never>] = [:]
+    /// Rows already found to have no seed during the cached paint, so a
+    /// repaint doesn't read the disk again.
+    private var seedMisses: Set<ContactID> = []
     private var keepsSeedsThroughNextRemoveAll = true
 
     init(repository: ContactsRepository, notificationCenter: NotificationCenter = .default) {
@@ -99,32 +101,23 @@ final class ContactPhotoLoader {
         cache.object(forKey: CacheKeyBox(CacheKey(id: id, kind: kind))) as? UIImage
     }
 
-    /// The seed thumbnail already in memory for `id`, if any. Something to
-    /// show in place of the initials while the live thumbnail loads; never a
-    /// reason to skip that load.
+    /// `id`'s seed thumbnail: something to show in place of the initials
+    /// while the live thumbnail loads, never a reason to skip that load. Kept
+    /// in memory once read. While the cached rows show, a seed not yet in
+    /// memory is read from the launch cache right here, on the main thread:
+    /// a ~5 KB file and a 128 px decode for a row being configured (well under
+    /// a millisecond on the benchmark simulator), so the photo paints in the
+    /// same frame as its row instead of after the main thread has worked
+    /// through the launch's full reload.
     func seedThumbnail(for id: ContactID) -> UIImage? {
-        seedImages[id]
-    }
-
-    /// Read `id`'s seed thumbnail from the launch cache, or nil when there is
-    /// none. Concurrent requests for one contact share one read.
-    private func loadSeedThumbnail(for id: ContactID) async -> UIImage? {
         if let seed = seedImages[id] { return seed }
-        if let load = seedLoads[id] { return await load.value }
-        let repository = self.repository
-        let load = Task<UIImage?, Never> {
-            guard let data = await repository.listThumbnailSeed(for: id) else { return nil }
-            return await Task.detached(priority: .userInitiated) {
-                ContactThumbnailSeed.decode(data)
-            }.value
+        guard repository.isShowingProvisionalContacts, !seedMisses.contains(id) else { return nil }
+        guard let data = repository.listThumbnailSeedNow(for: id),
+              let image = ContactThumbnailSeed.decode(data) else {
+            seedMisses.insert(id)
+            return nil
         }
-        seedLoads[id] = load
-        let image = await load.value
-        seedLoads[id] = nil
-        // A live answer that landed meanwhile wins.
-        if let image, cachedImage(for: id, kind: .thumbnail) == nil {
-            seedImages[id] = image
-        }
+        seedImages[id] = image
         return image
     }
 
@@ -155,7 +148,7 @@ final class ContactPhotoLoader {
         // the repository resolves photos through contacts it doesn't have
         // until the full fetch lands. Show the seed the last launch saved.
         if kind == .thumbnail, repository.isShowingProvisionalContacts {
-            return await loadSeedThumbnail(for: id)
+            return seedThumbnail(for: id)
         }
         if let task = inFlight[key] {
             if case .loaded(let image) = await task.value { return image }
@@ -237,6 +230,7 @@ final class ContactPhotoLoader {
         // replaced the cached list: seeds stay up while each row's live photo
         // loads. Any later change may have changed a photo, so seeds go.
         if repository.hasCompletedInitialLoad {
+            seedMisses.removeAll()
             if keepsSeedsThroughNextRemoveAll {
                 keepsSeedsThroughNextRemoveAll = false
             } else {

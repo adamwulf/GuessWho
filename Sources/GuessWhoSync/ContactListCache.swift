@@ -156,26 +156,28 @@ public final class ContactListCache: @unchecked Sendable {
     /// identical, only the date moves (it orders eviction); nothing is
     /// rewritten.
     func storeThumbnailSeed(_ imageData: Data, forKey key: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let url = thumbnailURL(forKey: key)
-        let digest = Data(SHA256.hash(data: imageData))
-        if let existing = try? Self.readHeader(of: url), existing == digest {
-            var values = URLResourceValues()
-            values.contentModificationDate = Date()
-            var touched = url
-            try touched.setResourceValues(values)
-            return
+        let trims: Bool
+        do {
+            lock.lock()
+            defer { lock.unlock() }
+            let url = thumbnailURL(forKey: key)
+            let digest = Data(SHA256.hash(data: imageData))
+            if let existing = try? Self.readHeader(of: url), existing == digest {
+                var values = URLResourceValues()
+                values.contentModificationDate = Date()
+                var touched = url
+                try touched.setResourceValues(values)
+                return
+            }
+            var entry = Data(Self.thumbnailMagic)
+            entry.append(digest)
+            entry.append(imageData)
+            try writeProtected(entry, to: url)
+            thumbnailWritesSinceTrim += 1
+            trims = thumbnailWritesSinceTrim >= Self.thumbnailWritesPerTrim
+            if trims { thumbnailWritesSinceTrim = 0 }
         }
-        var entry = Data(Self.thumbnailMagic)
-        entry.append(digest)
-        entry.append(imageData)
-        try writeProtected(entry, to: url)
-        thumbnailWritesSinceTrim += 1
-        if thumbnailWritesSinceTrim >= Self.thumbnailWritesPerTrim {
-            thumbnailWritesSinceTrim = 0
-            trimThumbnailsLocked(maxCount: Self.maximumThumbnailCount, maxBytes: Self.maximumThumbnailBytes)
-        }
+        if trims { trimThumbnails() }
     }
 
     func removeThumbnailSeed(forKey key: String) {
@@ -185,13 +187,11 @@ public final class ContactListCache: @unchecked Sendable {
     }
 
     /// Keep at most `maxCount` seeds and `maxBytes` of them, newest first.
+    /// The directory listing runs outside the lock — it is the slow part, and
+    /// a seed read must not wait for it — and only the deletions take it. A
+    /// seed rewritten between the two is at worst deleted and written again
+    /// on its next live load.
     func trimThumbnails(maxCount: Int = maximumThumbnailCount, maxBytes: Int = maximumThumbnailBytes) {
-        lock.lock()
-        defer { lock.unlock() }
-        trimThumbnailsLocked(maxCount: maxCount, maxBytes: maxBytes)
-    }
-
-    private func trimThumbnailsLocked(maxCount: Int, maxBytes: Int) {
         let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: thumbnailsDirectory, includingPropertiesForKeys: keys) else { return }
@@ -206,7 +206,9 @@ public final class ContactListCache: @unchecked Sendable {
             count += 1
             bytes += entry.size
             if count > maxCount || bytes > maxBytes {
+                lock.lock()
                 removeItem(entry.url)
+                lock.unlock()
                 removed += 1
             }
         }
