@@ -2,6 +2,11 @@
 """Summarize startup benchmark logs saved by run_startup_bench.sh.
 
     python3 -I parse_startup_logs.py <run-log> [<run-log> ...]
+    python3 -I parse_startup_logs.py --each-process <block-log> [...]
+
+With `--each-process`, every launch in each file counts as a run (a log
+saved once for a block of launches); otherwise each file is one run, its
+last launch.
 
 Prints one Markdown table: each metric's median and [min-max] across the
 given runs. Metrics come from the app's own log lines:
@@ -45,9 +50,8 @@ def number(value):
 PROCESS = re.compile(r"GuessWho\[(\d+):")
 
 
-def last_process_lines(path):
-    """The lines of the last GuessWho process in the file, so a saved log
-    whose time window overlaps the previous launch still yields one run."""
+def process_lines(path):
+    """Each GuessWho process's lines in the file, in the order they appear."""
     by_pid = {}
     order = []
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -60,21 +64,33 @@ def last_process_lines(path):
                 by_pid[pid] = []
                 order.append(pid)
             by_pid[pid].append(raw)
-    return by_pid[order[-1]] if order else []
+    return [by_pid[pid] for pid in order]
 
 
-def parse_run(path):
+def last_process_lines(path):
+    """The lines of the last GuessWho process in the file, so a saved log
+    whose time window overlaps the previous launch still yields one run."""
+    processes = process_lines(path)
+    return processes[-1] if processes else []
+
+
+def parse_run(lines):
     metrics = {}
     counts = {"full fetches": 0, "full fetches reused": 0, "reloads": 0, "list snapshots": 0,
               "list snapshots with rows": 0}
     snapshot_ms = 0.0
     first_reload_seen = False
-    for fields in filter(None, map(parse_line, last_process_lines(path))):
+    for fields in filter(None, map(parse_line, lines)):
         msg = fields.get("msg")
         if msg == "startup milestone":
             name = fields.get("milestone")
             metrics.setdefault(f"milestone: {name} (ms since process start)",
                                number(fields.get("sinceProcessStartMs")))
+            if name and name.endswith("_first_populated_frame") and "cached" in fields:
+                # Builds with the startup cache: whether that frame showed
+                # the cached rows.
+                metrics.setdefault("count: first populated frame cached",
+                                   1 if fields.get("cached") == "true" else 0)
         elif msg == "full contact fetch started":
             counts["full fetches"] += 1
         elif msg == "full contact fetch reused":
@@ -170,8 +186,13 @@ def parse_run(path):
     return metrics
 
 
-def main(paths):
-    runs = [parse_run(path) for path in paths]
+def main(args):
+    # `--each-process`: every GuessWho process in each file is a run (one
+    # saved log per block of launches); otherwise the last process per file.
+    if args and args[0] == "--each-process":
+        runs = [parse_run(lines) for path in args[1:] for lines in process_lines(path)]
+    else:
+        runs = [parse_run(last_process_lines(path)) for path in args]
     keys = []
     for run in runs:
         for key in run:
