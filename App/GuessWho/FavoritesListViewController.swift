@@ -55,6 +55,8 @@ final class FavoritesListViewController: UIViewController {
     private nonisolated(unsafe) var eventsChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var favoritesChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var guidesChangedObserver: NSObjectProtocol?
+    /// The launch's cached contact rows (docs/research/contacts-startup-cache.md).
+    private nonisolated(unsafe) var provisionalObserver: NSObjectProtocol?
 
     /// Coalesces the resolver's per-place repository reloads. Re-projecting
     /// Favorites resolves every event through a synchronous sidecar read, so
@@ -65,6 +67,7 @@ final class FavoritesListViewController: UIViewController {
 
     /// First-rows launch milestones — see `recordStartupSnapshot(items:)`.
     private var hasRecordedFirstPopulatedFrame = false
+    private var hasRecordedFirstLoadedFrame = false
     private var openedBeforeContactsLoaded = false
 
     #if targetEnvironment(simulator)
@@ -99,6 +102,7 @@ final class FavoritesListViewController: UIViewController {
         if let eventsChangedObserver { center.removeObserver(eventsChangedObserver) }
         if let favoritesChangedObserver { center.removeObserver(favoritesChangedObserver) }
         if let guidesChangedObserver { center.removeObserver(guidesChangedObserver) }
+        if let provisionalObserver { center.removeObserver(provisionalObserver) }
         pendingGuidesSnapshot?.cancel()
     }
 
@@ -284,6 +288,20 @@ final class FavoritesListViewController: UIViewController {
                 self?.scheduleGuidesSnapshot()
             }
         }
+
+        // The launch's cached contact rows: contact and department favorites
+        // resolve against them until the full fetch lands, so the default
+        // launch screen shows names and photos at once. The full fetch's
+        // `.contactsRepositoryDidReload` (above) re-resolves every row.
+        provisionalObserver = center.addObserver(
+            forName: .contactsRepositoryProvisionalListDidChange,
+            object: repository,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySnapshot(animated: false)
+            }
+        }
     }
 
     private func scheduleGuidesSnapshot() {
@@ -311,7 +329,8 @@ final class FavoritesListViewController: UIViewController {
             },
             place: { [guidesRepository] uuid in
                 UUID(uuidString: uuid).flatMap { guidesRepository.place(id: $0) }
-            }
+            },
+            includingProvisionalContacts: true
         )
 
         var byID: [FavoriteListItem.ID: FavoriteListItem] = [:]
@@ -357,6 +376,7 @@ final class FavoritesListViewController: UIViewController {
     private func recordStartupSnapshot(items: [FavoriteListItem]) {
         let contactItems = items.filter { $0.kind == .contact }
         let resolved = contactItems.filter { $0.contact != nil }.count
+        let cached = repository.isShowingProvisionalContacts
         #if targetEnvironment(simulator)
         if StartupBenchmark.isMeasuring(.favorites) {
             Self.benchLog.info("bench list snapshot", [
@@ -364,17 +384,27 @@ final class FavoritesListViewController: UIViewController {
                 "rows": items.count,
                 "contactRows": contactItems.count,
                 "resolvedContactRows": resolved,
+                "cached": cached,
                 "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
             ])
         }
         #endif
-        guard !hasRecordedFirstPopulatedFrame, viewIfLoaded?.window != nil,
-              resolved > 0, resolved == contactItems.count else { return }
-        hasRecordedFirstPopulatedFrame = true
+        guard viewIfLoaded?.window != nil, resolved > 0, resolved == contactItems.count else { return }
         let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        if !cached, !hasRecordedFirstLoadedFrame {
+            hasRecordedFirstLoadedFrame = true
+            DispatchQueue.main.async {
+                StartupMilestone.record("favorites_list_first_loaded_frame", [
+                    "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+                ])
+            }
+        }
+        guard !hasRecordedFirstPopulatedFrame else { return }
+        hasRecordedFirstPopulatedFrame = true
         StartupMilestone.record("favorites_list_first_snapshot", [
             "rows": "\(items.count)",
             "contactRows": "\(resolved)",
+            "cached": "\(cached)",
             "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
         ])
         DispatchQueue.main.async { [weak self] in
@@ -385,6 +415,7 @@ final class FavoritesListViewController: UIViewController {
             StartupMilestone.record("favorites_list_first_populated_frame", [
                 "visibleRows": "\(self.tableView.indexPathsForVisibleRows?.count ?? 0)",
                 "visibleContacts": "\(visibleIDs.count)",
+                "cached": "\(cached)",
                 "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
             ])
             #if targetEnvironment(simulator)
@@ -449,7 +480,19 @@ extension FavoritesListViewController: UITableViewDelegate {
                 didSelectPlace(place)
             }
         case .department:
-            if let department = item.department {
+            if repository.isShowingProvisionalContacts {
+                // Painted from the launch cache: the members list reads the
+                // full cache, so open it once the full fetch lands (well under
+                // a second), resolved again from that data.
+                Task { [weak self] in
+                    guard let self else { return }
+                    await self.repository.waitUntilInitialLoadCompletes()
+                    guard let favorite = self.store.items.first(where: { $0.matches(itemID) }),
+                          let department = self.repository.favoriteListItems(
+                              from: [favorite], event: { _ in nil }).first?.department else { return }
+                    self.didSelectDepartment(department)
+                }
+            } else if let department = item.department {
                 didSelectDepartment(department)
             }
         }
@@ -529,7 +572,7 @@ extension FavoritesListViewController: UITableViewDataSourcePrefetching {
             guard prefetchTasks[id] == nil,
                   photoLoader.cachedImage(for: id, kind: .thumbnail) == nil else { continue }
             prefetchTasks[id] = Task { [weak self, photoLoader] in
-                _ = await photoLoader.image(for: id, kind: .thumbnail)
+                _ = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     self?.prefetchTasks[id] = nil
                 }
@@ -752,15 +795,18 @@ private final class FavoriteCell: UITableViewCell {
                 let id = contact.contactID
                 representedContactID = id
                 iconView.contentMode = .scaleAspectFill
-                iconView.image = ContactAvatarImage.placeholder(for: contact, diameter: 24)
+                let placeholder = ContactAvatarImage.placeholder(for: contact, diameter: 24)
                 if let cached = photoLoader.cachedImage(for: id, kind: .thumbnail) {
                     iconView.image = cached
                 } else {
+                    // A launch-cache seed photo stands in until the live photo
+                    // answers — see `ContactsListViewController`'s cell.
+                    iconView.image = photoLoader.seedThumbnail(for: id) ?? placeholder
                     photoTask = Task { [weak self, photoLoader] in
-                        guard let image = await photoLoader.image(for: id, kind: .thumbnail) else { return }
+                        let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                         await MainActor.run {
                             guard self?.representedContactID == id else { return }
-                            self?.iconView.image = image
+                            self?.iconView.image = image ?? placeholder
                         }
                     }
                 }

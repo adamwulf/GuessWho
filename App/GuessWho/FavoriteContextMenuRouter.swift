@@ -26,6 +26,7 @@ final class FavoriteContextMenuRouter {
     /// sidebar uses this for inferred organization parents so menu policy still
     /// lives here rather than being duplicated in the view controller.
     private let contactForRow: (IndexPath) -> Contact?
+    private let repository: ContactsRepository
 
     init(
         repository: ContactsRepository,
@@ -34,6 +35,7 @@ final class FavoriteContextMenuRouter {
         itemForRow: @escaping (IndexPath) -> FavoriteListItem?,
         contactForRow: @escaping (IndexPath) -> Contact? = { _ in nil }
     ) {
+        self.repository = repository
         self.itemForRow = itemForRow
         self.contactForRow = contactForRow
         self.addToGroupMenu = AddToGroupMenu(repository: repository, host: host)
@@ -54,7 +56,9 @@ final class FavoriteContextMenuRouter {
         guard let item = itemForRow(indexPath) else { return nil }
         switch item.kind {
         case .contact:
-            guard let contact = item.contact else { return nil }
+            // A row painted from the launch cache has no full record yet; its
+            // menu appears once the full fetch lands, as on the People list.
+            guard let contact = item.contact, repository.contact(id: contact.contactID) != nil else { return nil }
             return addToGroupMenu.configuration(for: [contact])
         case .group:
             guard let group = item.group else { return nil }

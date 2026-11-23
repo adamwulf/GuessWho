@@ -378,6 +378,9 @@ enum StartupBenchmark {
     ) {
         Task { @MainActor in
             let started = DispatchTime.now().uptimeNanoseconds
+            // Painted from the launch cache: these are the seed photos, and the
+            // live ones are measured once the full fetch lands (below).
+            let paintedFromCache = repository.isShowingProvisionalContacts
             var loaded = 0
             // All loads start at once, as the cells' own loads do.
             let loads = visibleIDs.map { id in
@@ -390,9 +393,26 @@ enum StartupBenchmark {
                 "list": "\(launchTab)",
                 "visibleRows": visibleIDs.count,
                 "withPhoto": loaded,
+                "fromCache": paintedFromCache,
                 "durationMs": LoadTiming.milliseconds(since: started),
                 "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
             ])
+            if paintedFromCache {
+                await repository.waitUntilInitialLoadCompletes()
+                var live = 0
+                let liveLoads = visibleIDs.map { id in
+                    Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
+                }
+                for load in liveLoads {
+                    if await load.value { live += 1 }
+                }
+                log.info("bench visible thumbnails verified", [
+                    "list": "\(launchTab)",
+                    "visibleRows": visibleIDs.count,
+                    "withPhoto": live,
+                    "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
+                ])
+            }
 
             let sample = repository.contacts.filter(\.imageDataAvailable).prefix(10).map(\.contactID)
             for kind in [ContactPhotoKind.thumbnail, .fullSize] {
