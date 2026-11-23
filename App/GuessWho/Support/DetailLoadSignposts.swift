@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import GuessWhoLogging
 import os.signpost
 
 /// Points-of-interest signposts around the detail-page load pipeline
@@ -91,5 +93,50 @@ enum LoadTiming {
         let finishedAt = DispatchTime.now().uptimeNanoseconds
         guard finishedAt >= startedAt else { return 0 }
         return Double(finishedAt - startedAt) / 1_000_000
+    }
+}
+
+/// Launch milestones measured from the moment the kernel created this
+/// process, so a time includes dyld and runtime set-up as well as our own
+/// work. Each milestone is one `startup milestone` log line under
+/// `app.startup-load` and one points-of-interest signpost event, and each
+/// fires at most once per process, so the cost is a handful of log lines per
+/// launch. `docs/research/startup-contacts-load.md` reads these lines to
+/// build its phase table.
+@MainActor
+enum StartupMilestone {
+    private static let log = GuessWhoLog.logger("app.startup-load")
+    private static var recorded: Set<String> = []
+
+    /// Wall-clock time the kernel started this process, or nil when the
+    /// process table can't be read. Wall clock, because that is what the
+    /// kernel records; a launch is far too short for a clock change to matter.
+    private static let processStartDate: Date? = {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, u_int(mib.count), &info, &size, nil, 0) == 0 else { return nil }
+        let start = info.kp_proc.p_starttime
+        return Date(timeIntervalSince1970: TimeInterval(start.tv_sec) + TimeInterval(start.tv_usec) / 1_000_000)
+    }()
+
+    /// Milliseconds since the process started, or -1 when unknown.
+    static func millisecondsSinceProcessStart() -> Double {
+        guard let processStartDate else { return -1 }
+        return Date().timeIntervalSince(processStartDate) * 1000
+    }
+
+    /// Record `name` once. Later calls with the same name do nothing, so a
+    /// call site on a path that runs repeatedly (a list snapshot) still marks
+    /// only the first time.
+    static func record(_ name: StaticString, _ context: [String: String] = [:]) {
+        let key = "\(name)"
+        guard recorded.insert(key).inserted else { return }
+        let elapsed = millisecondsSinceProcessStart()
+        os_signpost(.event, log: StartupLoadSignpost.log, name: name, "%{public}.1f", elapsed)
+        var fields: [String: String] = context
+        fields["milestone"] = key
+        fields["sinceProcessStartMs"] = String(format: "%.1f", elapsed)
+        log.info("startup milestone", fields)
     }
 }

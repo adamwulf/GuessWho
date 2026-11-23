@@ -1000,6 +1000,53 @@ struct FileSystemSidecarStoreTests {
         #expect(attemptsSeen == Array(repeating: 0, count: keys.count + 1))
     }
 
+    // A corpus walk told to stop inside the coordinated claim (the iCloud path)
+    // reads no more files: the stop is checked before the listing and before
+    // each file capture, and the error escapes the claim intact. Stopping after
+    // the first check lets the listing happen and then reads nothing, so the
+    // progress hook sees only the grant and the listing units.
+    @Test
+    func aStoppedCorpusWalkReadsNoFileInsideTheClaim() throws {
+        let root = makeRoot()
+        defer { cleanup(root) }
+        let keys = (0..<3).map { SidecarKey(kind: .contact, id: "stop-item-\($0)") }
+        for key in keys { try plantEnvelope(envelope(id: key.id), at: key, root: root) }
+
+        let coordinator = CountingSidecarFileCoordinator(root: root)
+        let hookCalls = ThreadSafeBox<Int>(0)
+        let store = FileSystemSidecarStore(
+            root: root,
+            ubiquity: ProductionUbiquityProvider(),
+            coordinatesUbiquitousAccess: true,
+            fileCoordinator: coordinator,
+            busyHandler: { _, _, _ in .retry },
+            perAttemptTimeout: 5
+        )
+        store.corpusProgressHookForTesting = { hookCalls.value += 1 }
+
+        let checks = ThreadSafeBox<Int>(0)
+        var visited = 0
+        #expect(throws: CorpusWalkStopped.self) {
+            try store.walkCorpus(
+                reading: [.contact],
+                listing: [.contact],
+                shouldStop: {
+                    checks.value += 1
+                    return checks.value > 1
+                }
+            ) { _, _ in visited += 1 }
+        }
+        #expect(coordinator.readCount == 1)
+        #expect(hookCalls.value == 2)
+        #expect(visited == 0)
+
+        // Not stopped, the same walk captures every file.
+        hookCalls.value = 0
+        try store.walkCorpus(reading: [.contact], listing: [.contact], shouldStop: { false }) { _, _ in visited += 1 }
+        #expect(visited == keys.count)
+        #expect(hookCalls.value == keys.count + 2)
+    }
+
     // Filesystem ubiquity probe mirror for the test above — asserts a local
     // temp root would classify `false`, so a coordinating store there proves
     // policy is caller-driven, not probe-driven.

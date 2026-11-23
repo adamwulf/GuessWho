@@ -236,6 +236,8 @@ public enum ContactsRepositoryReloadOutcome: Equatable, Sendable {
 @Observable
 public final class ContactsRepository: NSObject {
     private let contactsStore: ContactStoreProtocol
+    /// Folds the list rows' Contacts thumbnail reads into batched reads.
+    @ObservationIgnored private let thumbnailBatcher: ContactThumbnailBatcher
 
     // The sidecar write engine and the standalone favorites store. BOTH are
     // Optional and nil in the `.unavailable` storage state (no writable sidecar
@@ -522,6 +524,9 @@ public final class ContactsRepository: NSObject {
         photoSourceDefaults: UserDefaults = .standard
     ) {
         self.contactsStore = contacts
+        self.thumbnailBatcher = ContactThumbnailBatcher { localIDs in
+            try await contacts.loadThumbnailImageData(localIDs: localIDs)
+        }
         self.sync = sync
         self.favorites = favorites
         self.notificationCenter = notificationCenter
@@ -589,20 +594,35 @@ public final class ContactsRepository: NSObject {
         isLoading = true
         var fetchedContacts = false
         var fetchFailure: String?
+        var clock = ReloadPhaseClock()
+        #if canImport(os)
+        // Its own id: a superseded reload's interval can overlap the next one.
+        let signpostState = SyncSignpost.signposter.beginInterval(
+            "contacts_reload", id: SyncSignpost.signposter.makeSignpostID())
+        defer { SyncSignpost.signposter.endInterval("contacts_reload", signpostState) }
+        #endif
+        // The sidecar corpus walk reads no Contacts data, so it runs while
+        // Contacts answers instead of after; see `EarlyProjectionWalk`.
+        let walkReport = ReloadWalkReport(earlyWalk: sync == nil ? "none" : "superseded")
+        let earlyWalk = startEarlyProjectionWalk(report: walkReport)
         do {
             let fetched = try await contactsStore.fetchAll()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
+            clock.lap("fetchMs")
             setContacts(fetched)
+            clock.lap("indexMs")
             lastError = nil
             fetchedContacts = true
         } catch {
             guard contactGeneration == contactReloadGeneration else { return .superseded }
+            clock.lap("fetchMs")
             setContacts([])
             recordFailure("Contacts fetch failed", error)
             fetchFailure = "Contacts fetch failed: \(error.localizedDescription)"
         }
         if fetchedContacts {
             await repairPendingCreationTimestamps()
+            clock.lap("repairTimestampsMs")
         }
         // The engine fuses the three wholesale derived values into one corpus
         // walk: one `allKeys()` enumeration, one read per contact envelope, and
@@ -615,7 +635,9 @@ public final class ContactsRepository: NSObject {
         if generation == refreshGeneration {
             await refreshFullSidecarProjectionCaches(
                 generation: generation,
-                groupIdentities: fetchedContacts ? .resolveAndRefreshAll : .none
+                groupIdentities: fetchedContacts ? .resolveAndRefreshAll : .none,
+                earlyWalk: earlyWalk,
+                report: walkReport
             )
         } else if fetchedContacts {
             // Preserve the independent group-identity refresh even when a
@@ -624,6 +646,7 @@ public final class ContactsRepository: NSObject {
             // the winning steady-state reload still enumerates exactly once.
             await refreshAllGroupIdentities()
         }
+        clock.lap("sidecarProjectionMs")
         // A newer direct reload owns the Contacts result and its notification.
         // A sidecar-only refresh does not: even when it superseded the projection
         // reads above, the Contacts array was still freshly published and must
@@ -646,10 +669,165 @@ public final class ContactsRepository: NSObject {
         initialLoadWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
         postDidReload()
+        // The post delivers synchronously, so this phase is the time the
+        // observers (the lists' snapshots, the photo cache) spent on it.
+        clock.lap("publishMs")
         if inFlightSidecarChangeSet?.generation == generation {
             inFlightSidecarChangeSet = nil
         }
+        logReloadPhases(clock, outcome: outcome, walk: walkReport)
         return outcome
+    }
+
+    /// What one reload's projection walk did, for its breadcrumb. Owned by
+    /// that reload, so a concurrent refresh can't overwrite it.
+    final class ReloadWalkReport {
+        /// `used`; `rewalked` (a local write or a failed walk meant walking
+        /// again); `stopped` (a newer refresh made the projection moot during
+        /// the fetch while the early walk was still running, so it was cut
+        /// short; whatever it had read, possibly every file, was wasted);
+        /// `superseded` (the same, but the early walk had already finished, so
+        /// its whole read was wasted); `dropped` (the walk was used, but a
+        /// refresh that landed after the fetch dropped its projection; the old
+        /// code dropped its own walk then too, so this costs nothing extra);
+        /// or `none` (no sidecar storage). After `stopped`, `superseded`, or
+        /// `dropped` the newer refresh provides the projection.
+        var earlyWalk: String
+        /// Milliseconds from the end of the fetch until the projection was
+        /// ready; nil when this reload didn't walk.
+        var walkMilliseconds: Double?
+
+        init(earlyWalk: String) { self.earlyWalk = earlyWalk }
+    }
+
+    private static let reloadLog = Logger(label: "sync.contact-reload")
+
+    /// A corpus walk started at the top of `reload()` so it overlaps the
+    /// Contacts fetch instead of following it. Its result is used only when
+    /// this device wrote no sidecar while it ran (the engine's
+    /// `localWriteGeneration` is unchanged); otherwise the reload walks again,
+    /// exactly as it did before the overlap, so a stamp or link written during
+    /// the fetch is never hidden. Changes from other devices need no check
+    /// here: they arrive as `.guessWhoSidecarsDidChange`, which supersedes the
+    /// reload's projection through `refreshGeneration`.
+    ///
+    /// Once `refreshGeneration` moves past the reload that started it, nothing
+    /// will use the walk's result, so `stop` ends it before it reads more
+    /// files, if it is still running. A walk that already finished has read
+    /// the corpus for nothing: on iCloud storage, when the file watcher's
+    /// launch-time full refresh lands after the early walk but before the
+    /// fetch ends, that launch reads the corpus once more than it did before
+    /// the overlap (off the main thread). The reload's breadcrumb says which
+    /// happened (`stopped` vs. `superseded`).
+    struct EarlyProjectionWalk {
+        let task: Task<GuessWhoSync.ContactReloadProjection?, Never>
+        let startedAtWriteGeneration: UInt64
+        let stop: CorpusWalkStop
+        let report: ReloadWalkReport
+
+        /// The walk's projection, or nil when it failed, was stopped, or a
+        /// local write happened since it started.
+        func projectionIfCurrent(sync: GuessWhoSync) async -> GuessWhoSync.ContactReloadProjection? {
+            let projection = await task.value
+            guard sync.localWriteGeneration.current == startedAtWriteGeneration else { return nil }
+            return projection
+        }
+    }
+
+    private func startEarlyProjectionWalk(report: ReloadWalkReport) -> EarlyProjectionWalk? {
+        guard let sync else { return nil }
+        // Read before the walk starts, so a write racing its first reads
+        // still counts as "since it started".
+        let writeGeneration = sync.localWriteGeneration.current
+        let stop = CorpusWalkStop()
+        let log = Self.reloadLog
+        let walk = EarlyProjectionWalk(
+            task: Task {
+                // The walk runs on a global queue, off the main actor, and
+                // marks itself finished on that thread the moment it ends, so
+                // a stop requested after that reports the read as wasted even
+                // while the main actor is still busy.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let projection: GuessWhoSync.ContactReloadProjection?
+                        do {
+                            projection = try sync.contactReloadProjection(shouldStop: { stop.isStopped })
+                        } catch is CorpusWalkStopped {
+                            projection = nil
+                        } catch {
+                            // The reload walks again; this only records why.
+                            log.notice("early contacts projection walk failed", metadata: error.logMetadata())
+                            projection = nil
+                        }
+                        stop.markFinished()
+                        continuation.resume(returning: projection)
+                    }
+                }
+            },
+            startedAtWriteGeneration: writeGeneration,
+            stop: stop,
+            report: report
+        )
+        pendingEarlyWalk = walk
+        return walk
+    }
+
+    /// The early walk of the reload that currently owns `refreshGeneration`,
+    /// until that reload consumes it. Advancing `refreshGeneration` stops it.
+    @ObservationIgnored private(set) var pendingEarlyWalk: EarlyProjectionWalk?
+
+    /// Times a reload used its early walk instead of walking again, for tests.
+    @ObservationIgnored private(set) var earlyWalkUseCount = 0
+
+    /// One `contacts reload phases` line per winning reload: how long each
+    /// phase took, so a launch log shows where the time went without a trace.
+    private func logReloadPhases(
+        _ clock: ReloadPhaseClock,
+        outcome: ContactsRepositoryReloadOutcome,
+        walk: ReloadWalkReport
+    ) {
+        var metadata: Logger.Metadata = [
+            "contacts": .stringConvertible(contacts.count),
+            "totalMs": .string(String(format: "%.1f", clock.totalMilliseconds)),
+            "earlyWalk": .string(walk.earlyWalk),
+        ]
+        for phase in clock.phases {
+            metadata[phase.key] = .string(String(format: "%.1f", phase.milliseconds))
+        }
+        if let walkMilliseconds = walk.walkMilliseconds {
+            metadata["projectionWalkMs"] = .string(String(format: "%.1f", walkMilliseconds))
+        }
+        if case .failed = outcome {
+            metadata["outcome"] = "failed"
+        }
+        Self.reloadLog.info("contacts reload phases", metadata: metadata)
+    }
+
+    /// Start the launch's full Contacts fetch now, before the app builds its
+    /// scene, when access is already granted. The fetch runs off the main
+    /// actor; the launch `reload()` a moment later calls the store's
+    /// `fetchAll()` again, and `CNContactStoreAdapter` joins it to this fetch
+    /// instead of starting another (its single-flight). The scene setup in
+    /// between used to delay the fetch's start by ~70 ms warm and up to
+    /// ~470 ms cold on the benchmark simulator. Nothing is fetched before
+    /// access is granted, so a first launch's permission prompt still comes
+    /// first. The result is discarded here — the reload owns publication — and
+    /// a contact change in between makes the reload fetch afresh (the
+    /// adapter's store-change generation). A store without a single-flight
+    /// simply fetches twice. Returns the task so a test can await it.
+    @discardableResult
+    public func prefetchForLaunch() -> Task<Void, Never> {
+        let store = contactsStore
+        let log = Self.reloadLog
+        return Task.detached(priority: .userInitiated) {
+            guard await store.contactsAuthorizationStatus() == .authorized else { return }
+            do {
+                _ = try await store.fetchAll()
+            } catch {
+                // The reload's own fetch reports and records the failure.
+                log.notice("launch contacts prefetch failed", metadata: error.logMetadata())
+            }
+        }
     }
 
     /// Suspend a cold-cache consumer until the first winning direct reload has
@@ -716,7 +894,9 @@ public final class ContactsRepository: NSObject {
     @discardableResult
     private func refreshFullSidecarProjectionCaches(
         generation: Int,
-        groupIdentities pass: GroupIdentityPass = .none
+        groupIdentities pass: GroupIdentityPass = .none,
+        earlyWalk: EarlyProjectionWalk? = nil,
+        report: ReloadWalkReport? = nil
     ) async -> GuessWhoSync.ContactReloadProjection? {
         guard let sync else {
             contactTimestampsByID = [:]
@@ -724,8 +904,28 @@ public final class ContactsRepository: NSObject {
             linkCountsByID = [:]
             return nil
         }
-        let projection = try? await sync.contactReloadProjection()
+        let walkStartedAt = DispatchTime.now().uptimeNanoseconds
+        let projection: GuessWhoSync.ContactReloadProjection?
+        if let earlyWalk {
+            if pendingEarlyWalk?.stop === earlyWalk.stop { pendingEarlyWalk = nil }
+            if let early = await earlyWalk.projectionIfCurrent(sync: sync) {
+                projection = early
+                earlyWalkUseCount += 1
+                report?.earlyWalk = "used"
+            } else {
+                projection = try? await sync.contactReloadProjection()
+                report?.earlyWalk = "rewalked"
+            }
+        } else {
+            projection = try? await sync.contactReloadProjection()
+        }
+        report?.walkMilliseconds = ReloadPhaseClock.milliseconds(
+            from: walkStartedAt, to: DispatchTime.now().uptimeNanoseconds)
         guard generation == refreshGeneration else {
+            // A refresh landed after the fetch, while this pass waited for the
+            // early walk; its projection is dropped below. The old code walked
+            // after the fetch and dropped that walk too, so no extra cost.
+            if report?.earlyWalk == "used" { report?.earlyWalk = "dropped" }
             // Before B2-5, group identities refreshed before the projection
             // scans and therefore still ran when a notification arrived during
             // a scan. Preserve that concurrency behavior for the contact
@@ -758,7 +958,11 @@ public final class ContactsRepository: NSObject {
             } else {
                 await refreshAllGroupIdentities()
             }
-            guard generation == refreshGeneration else { return projection }
+            guard generation == refreshGeneration else {
+                // Same as the guard above: dropped after the fetch, no extra cost.
+                if report?.earlyWalk == "used" { report?.earlyWalk = "dropped" }
+                return projection
+            }
         case .resolveAll:
             await refreshAllGroupIdentities(
                 groupKeys: projection?.groupKeys, refreshFingerprints: false)
@@ -1510,7 +1714,9 @@ public final class ContactsRepository: NSObject {
     private func systemPhoto(for contact: Contact, kind: ContactPhotoKind) async throws -> ContactPhoto? {
         switch kind {
         case .thumbnail:
-            guard let data = try await contactsStore.loadThumbnailImageData(localID: contact.localID) else {
+            // Batched with the other rows asking at the same time; same three
+            // outcomes as the single read (bytes, nil, contactNotFound).
+            guard let data = try await thumbnailBatcher.thumbnail(localID: contact.localID) else {
                 if contact.imageDataAvailable {
                     Self.photoLog.notice("thumbnail missing despite imageDataAvailable=true", metadata: [
                         "localID": .string(contact.localID),
@@ -5535,6 +5741,20 @@ public final class ContactsRepository: NSObject {
     /// (or removes it when the store reports it gone); a thrown re-read leaves the
     /// prior cached projection in place — the error is isolated to this one
     /// `localID`, never aborting a batch or leaving indexes half-built.
+    private func refetch(localID: String, into working: inout ContactWorkingSet) async {
+        do {
+            if let fresh = try await contactsStore.fetch(localID: localID) {
+                working.upsert(fresh, at: localID)
+            } else {
+                working.remove(localID: localID)
+            }
+            lastError = nil
+        } catch {
+            // Same isolation as the array form below.
+            recordFailure("Contact fetch failed", error)
+        }
+    }
+
     private func refetch(localID: String, into working: inout [Contact]) async {
         do {
             let fresh = try await contactsStore.fetch(localID: localID)
@@ -5621,7 +5841,16 @@ public final class ContactsRepository: NSObject {
     /// `contactReloadGeneration` below because a projection refresh cannot
     /// replace it. `reload()` also clears pending work it subsumes, so full and
     /// scoped projection reads cannot clobber each other in either order.
-    @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var refreshGeneration = 0 {
+        didSet {
+            // The reload that started the pending early walk no longer owns
+            // the projection, so nothing will use that walk; stop it.
+            if let walk = pendingEarlyWalk {
+                walk.report.earlyWalk = walk.stop.stop() ? "stopped" : "superseded"
+            }
+            pendingEarlyWalk = nil
+        }
+    }
 
     /// Direct Contacts reload ownership, deliberately separate from
     /// `refreshGeneration`: sidecar work can supersede projection reads but can
@@ -5986,20 +6215,46 @@ public final class ContactsRepository: NSObject {
 
     private func apply(_ changeSet: ContactChangeSet) async {
         guard !changeSet.changes.isEmpty else { return }
-        // Coalesce the whole delta into ONE index rebuild: apply every change to
-        // a single local copy (re-fetching `.updated` records as we go, in
-        // history order — a delete then re-add of the same localID must settle as
-        // present), then commit once — one rebuild per BATCH, not per change.
-        var updated = contacts
+        // Read every updated record in ONE batched store read up front (one
+        // unified query costs about the same as one record), then apply the
+        // changes in history order to a single local copy and commit once —
+        // one index rebuild per BATCH, not per change. A delete then re-add of
+        // the same localID still settles as present: the batch holds each
+        // record's current state, exactly what the per-change re-read saw.
+        let updatedIDs = changeSet.changes.compactMap { change -> String? in
+            if case .updated(let localID) = change { return localID }
+            return nil
+        }
+        // Nil means "read each updated record on its own" — the fallback when
+        // the batch as a whole failed, which keeps each failure isolated to
+        // its own record.
+        var fetched: [String: Contact]?
+        if !updatedIDs.isEmpty {
+            do {
+                fetched = try await contactsStore.fetch(localIDs: updatedIDs)
+            } catch {
+                recordFailure("Contacts batch fetch failed", error)
+            }
+        }
+        var working = ContactWorkingSet(contacts)
         for change in changeSet.changes {
             switch change {
             case .updated(let localID):
-                await refetch(localID: localID, into: &updated)
+                if let fetched {
+                    if let fresh = fetched[localID] {
+                        working.upsert(fresh, at: localID)
+                    } else {
+                        working.remove(localID: localID)
+                    }
+                } else {
+                    await refetch(localID: localID, into: &working)
+                }
             case .deleted(let localID):
-                updated.removeAll { $0.localID == localID }
+                working.remove(localID: localID)
             }
         }
-        setContacts(updated)
+        if fetched != nil { lastError = nil }
+        setContacts(working.contacts)
         postDidReload()
     }
 
@@ -6032,33 +6287,47 @@ public final class ContactsRepository: NSObject {
     /// and phantoms interleave by the same rules (a phantom has no timestamp, so
     /// under a time order it sorts to the end, exactly like an unstamped record).
     private func sorted<T>(_ items: [T], keyContact: (T) -> Contact) -> [T] {
-        switch sortOrder {
-        case .lastFirst:
-            return items.sorted { lhs, rhs in
-                nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.lastNameSortKey)
-            }
-        case .firstLast:
-            return items.sorted { lhs, rhs in
-                nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.firstNameSortKey)
-            }
-        case .created, .lastModified, .lastInteracted, .lastViewed:
-            let kind = sortOrder.timestampKind ?? .modified
-            return items.sorted { lhs, rhs in
-                let lt = timestamp(kind, for: keyContact(lhs)) ?? .distantPast
-                let rt = timestamp(kind, for: keyContact(rhs)) ?? .distantPast
-                if lt != rt { return lt > rt }   // DESC: most recent first
-                // Stable tie-break for equal (incl. both-nil) timestamps.
-                return nameOrdered(keyContact(lhs), keyContact(rhs), primaryKey: \.lastNameSortKey)
-            }
+        // Every key is computed once per item, not twice per comparison: the
+        // computed sort keys trim and join strings, and a time order's
+        // timestamp lookup parses the contact's URLs. The comparisons are
+        // the same ones on the same values, so the order is unchanged.
+        let primaryKey: KeyPath<Contact, String> = sortOrder == .firstLast ? \.firstNameSortKey : \.lastNameSortKey
+        let kind = sortOrder.timestampKind
+        let keyed = items.map { item -> SortKeys<T> in
+            let contact = keyContact(item)
+            return SortKeys(
+                item: item,
+                primary: contact[keyPath: primaryKey],
+                display: contact.displayName,
+                timestamp: kind.map { timestamp($0, for: contact) ?? .distantPast }
+            )
         }
+        return keyed.sorted { lhs, rhs in
+            if let lt = lhs.timestamp, let rt = rhs.timestamp, lt != rt {
+                return lt > rt   // DESC: most recent first
+            }
+            // Name orders, and the tie-break for equal (incl. both-nil)
+            // timestamps, which always uses the last-name key.
+            return Self.nameOrdered(lhs, rhs)
+        }.map(\.item)
     }
 
-    /// Shared alphabetical comparator: compare `primaryKey` case-insensitively,
-    /// breaking ties on `displayName`. Returns true when `lhs` sorts before `rhs`.
-    private func nameOrdered(_ lhs: Contact, _ rhs: Contact, primaryKey: KeyPath<Contact, String>) -> Bool {
-        let primary = lhs[keyPath: primaryKey].localizedCaseInsensitiveCompare(rhs[keyPath: primaryKey])
+    /// One item's precomputed sort keys; see `sorted(_:keyContact:)`.
+    private struct SortKeys<T> {
+        let item: T
+        let primary: String
+        let display: String
+        /// Nil for name orders.
+        let timestamp: Date?
+    }
+
+    /// Shared alphabetical comparator: compare the primary key
+    /// case-insensitively, breaking ties on `displayName`. Returns true when
+    /// `lhs` sorts before `rhs`.
+    private static func nameOrdered<T>(_ lhs: SortKeys<T>, _ rhs: SortKeys<T>) -> Bool {
+        let primary = lhs.primary.localizedCaseInsensitiveCompare(rhs.primary)
         if primary != .orderedSame { return primary == .orderedAscending }
-        return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
     }
 
     /// The cached timestamp `kind` for `contact`, or nil when the contact is

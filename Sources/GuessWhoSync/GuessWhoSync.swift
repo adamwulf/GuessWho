@@ -182,6 +182,13 @@ public final class GuessWhoSync: @unchecked Sendable {
     internal let placeCorpusCache = PlaceCorpusCache()
     internal let linkCorpusCache = LinkCorpusCache()
 
+    /// Advances after every sidecar envelope write or delete this engine
+    /// makes. A corpus walk started early (the contacts reload starts its walk
+    /// alongside the Contacts fetch) compares it before and after to learn
+    /// whether this device changed anything the walk may have missed; changes
+    /// from other devices arrive as `.guessWhoSidecarsDidChange` instead.
+    internal let localWriteGeneration = LocalWriteGeneration()
+
     /// One launch-stable contact-detail Recent Events window. The attendee
     /// index is keyed by exact interval, so recomputing `Date()` per contact
     /// would miss by seconds and repeat the 11-year EventKit walk.
@@ -260,17 +267,23 @@ public final class GuessWhoSync: @unchecked Sendable {
         try walkSidecarCorpus(reading: kinds, listing: kinds, visit)
     }
 
+    /// `shouldStop` lets a caller abandon a walk whose result it no longer
+    /// needs: it is checked before each file is read, and once it returns true
+    /// the walk throws `CorpusWalkStopped`.
     internal func walkSidecarCorpus(
         reading readKinds: Set<SidecarKind>,
         listing listedKinds: Set<SidecarKind>,
+        shouldStop: @escaping @Sendable () -> Bool = { false },
         _ visit: (SidecarKey, Result<SidecarEnvelope?, Error>) throws -> Void
     ) throws {
         if let corpusReader = sidecars as? SidecarCorpusReading {
-            try corpusReader.walkCorpus(reading: readKinds, listing: listedKinds, visit)
+            try corpusReader.walkCorpus(reading: readKinds, listing: listedKinds, shouldStop: shouldStop, visit)
             return
         }
 
+        if shouldStop() { throw CorpusWalkStopped() }
         for key in try sidecars.allKeys() where listedKinds.contains(key.kind) {
+            if shouldStop() { throw CorpusWalkStopped() }
             let result = readKinds.contains(key.kind)
                 ? Result { try sidecars.read(key) }
                 : .success(nil)
@@ -342,6 +355,7 @@ public final class GuessWhoSync: @unchecked Sendable {
     /// callers to remember cache maintenance. Conflict reconciliation uses the
     /// store's multi-version API and invalidates explicitly after its write.
     private func invalidateCorpusCaches(ifAffectedBy key: SidecarKey) {
+        localWriteGeneration.advance()
         invalidatePlaceCorpus(ifAffectedBy: key)
         if key.kind == .link {
             invalidateLinkCorpus()
@@ -1231,8 +1245,11 @@ public final class GuessWhoSync: @unchecked Sendable {
     /// Fused wholesale projection for `ContactsRepository.reload()` and its
     /// full sidecar refresh fallback. `allKeys()` runs once; contact envelopes
     /// feed timestamps and each contact's current photo cell, and link envelopes
-    /// feed BOTH link-derived values.
-    func contactReloadProjection() throws -> ContactReloadProjection {
+    /// feed BOTH link-derived values. `shouldStop` abandons the walk (see
+    /// `walkSidecarCorpus`).
+    func contactReloadProjection(
+        shouldStop: @escaping @Sendable () -> Bool = { false }
+    ) throws -> ContactReloadProjection {
         var timestamps: [String: ContactTimestamps] = [:]
         var photoCells = ContactPhotoCellProjection()
         var links = LinkEndpointProjection(endpoints: [], counts: [:])
@@ -1242,7 +1259,8 @@ public final class GuessWhoSync: @unchecked Sendable {
 
         try walkSidecarCorpus(
             reading: [.contact, .link],
-            listing: [.contact, .link, .group]
+            listing: [.contact, .link, .group],
+            shouldStop: shouldStop
         ) { key, readResult in
             switch key.kind {
             case .contact:
@@ -1297,11 +1315,13 @@ public final class GuessWhoSync: @unchecked Sendable {
 
     /// Async overload that keeps the single fused corpus walk off the caller's
     /// actor and the main thread.
-    func contactReloadProjection() async throws -> ContactReloadProjection {
+    func contactReloadProjection(
+        shouldStop: @escaping @Sendable () -> Bool = { false }
+    ) async throws -> ContactReloadProjection {
         try await withCheckedThrowingContinuation { [self] continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try self.contactReloadProjection()
+                    let result = try self.contactReloadProjection(shouldStop: shouldStop)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -1902,8 +1922,13 @@ public final class GuessWhoSync: @unchecked Sendable {
                 if !error.isSidecarTimeout { moveBack(moved, from: winnerKey, after: error) }
                 throw error
             }
+            // Advanced after the winner's write too: these multi-key writes
+            // bypass `KeyLockedContext`, whose `didWrite` advances it for every
+            // other envelope write.
+            localWriteGeneration.advance()
             for loser in losers {
                 try sidecars.delete(SidecarKey(kind: .contact, id: loser))
+                localWriteGeneration.advance()
             }
             return folded
         }

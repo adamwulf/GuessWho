@@ -3,6 +3,7 @@ import Contacts
 import Foundation
 import Testing
 @testable import GuessWhoSync
+import GuessWhoSyncTesting
 
 /// Covers `CNContactStoreAdapter`'s store-free logic: the CN↔Contact mapping
 /// pair (`toContact` / `apply`), the fetch-key contract, the save-request
@@ -375,6 +376,41 @@ struct CNContactStoreAdapterTests {
         #expect(repository.contacts.first?.givenName == "Snapshot 1")
         #expect(repository.isLoading == false)
         #expect(repository.hasCompletedInitialLoad)
+    }
+
+    @Test @MainActor
+    func theLaunchReloadJoinsTheLaunchPrefetchInsteadOfFetchingAgain() async {
+        let spy = BlockingFetchAllSpy()
+        let adapter = CNContactStoreAdapter(fetchAllWork: { _, keys in
+            spy.fetch(keys: keys)
+        })
+        // The adapter reads the real system access status, so a wrapper that
+        // reports "granted" routes the repository's fetches to it.
+        let store = BatchCountingContactStore(InMemoryContactStore())
+        await store.forwardFetchAll { try await adapter.fetchAll() }
+        let repository = ContactsRepository(contacts: store, notificationCenter: NotificationCenter())
+
+        let prefetch = repository.prefetchForLaunch()
+        #expect(spy.waitForFetchCount(1))
+        let reload = Task { @MainActor in await repository.reload() }
+        var joined = false
+        for _ in 0..<1_000 {
+            if await adapter.inFlightFetchAllCallerCountForTesting == 2 {
+                joined = true
+                break
+            }
+            await Task.yield()
+        }
+        #expect(joined)
+
+        spy.releaseFirstFetch()
+        await prefetch.value
+        let outcome = await reload.value
+
+        #expect(spy.fetchCount == 1)
+        #expect(await adapter.startedFetchAllCountForTesting == 1)
+        #expect(outcome == .published(itemCount: 1))
+        #expect(repository.contacts.first?.givenName == "Snapshot 1")
     }
 
     @Test @MainActor

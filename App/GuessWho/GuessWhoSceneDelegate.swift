@@ -96,6 +96,7 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
             "activationState": Self.activationStateName(scene.activationState),
             "urlContextCount": connectionOptions.urlContexts.count
         ])
+        StartupMilestone.record("scene_will_connect")
 
         guard let windowScene = scene as? UIWindowScene else { return }
         guard let appDelegate = UIApplication.shared.delegate as? GuessWhoAppDelegate else {
@@ -1772,6 +1773,12 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         if let section = restoring?.section, let index = SidebarTab.allCases.firstIndex(of: section) {
             tabs.selectedIndex = index
         }
+        #if targetEnvironment(simulator)
+        // Startup benchmark: the People list is the screen being measured.
+        if StartupBenchmark.isStartupBenchRun, let index = SidebarTab.allCases.firstIndex(of: .people) {
+            tabs.selectedIndex = index
+        }
+        #endif
 
         // Seed the restore section from the current tab (`didSelect` only fires
         // on later user taps).

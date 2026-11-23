@@ -270,17 +270,28 @@ public final class FileSystemSidecarStore: SidecarStoreProtocol {
         listing listedKinds: Set<SidecarKind>,
         _ visit: (SidecarKey, Result<SidecarEnvelope?, Error>) throws -> Void
     ) throws {
+        try walkCorpus(reading: readKinds, listing: listedKinds, shouldStop: { false }, visit)
+    }
+
+    func walkCorpus(
+        reading readKinds: Set<SidecarKind>,
+        listing listedKinds: Set<SidecarKind>,
+        shouldStop: @escaping @Sendable () -> Bool,
+        _ visit: (SidecarKey, Result<SidecarEnvelope?, Error>) throws -> Void
+    ) throws {
         var keys: [SidecarKey] = []
         var listingError: Error?
         var outcomes: [SidecarKey: ReadBytesOutcome] = [:]
 
         try coordinatedCorpusRead { safeRoot, reportProgress in
             do {
+                if shouldStop() { throw CorpusWalkStopped() }
                 keys = try self.listKeys(ofKinds: listedKinds, under: safeRoot, requestDownloads: false)
                 // Authoritative listing captured — one unit of progress.
                 reportProgress()
                 outcomes.reserveCapacity(keys.count)
                 for key in keys where readKinds.contains(key.kind) {
+                    if shouldStop() { throw CorpusWalkStopped() }
                     outcomes[key] = self.readBytes(at: self.fileURL(for: key, root: safeRoot))
                     // Each file capture is its own unit; refresh the budget.
                     reportProgress()
@@ -291,7 +302,7 @@ public final class FileSystemSidecarStore: SidecarStoreProtocol {
         }
         if let listingError { throw listingError }
 
-        try visitCapturedCorpus(keys: keys, outcomes: outcomes, visit)
+        try visitCapturedCorpus(keys: keys, outcomes: outcomes, shouldStop: shouldStop, visit)
     }
 
     // Explicit-key form used by correctness tests (including a key that is
@@ -317,10 +328,12 @@ public final class FileSystemSidecarStore: SidecarStoreProtocol {
     private func visitCapturedCorpus(
         keys: [SidecarKey],
         outcomes: [SidecarKey: ReadBytesOutcome],
+        shouldStop: () -> Bool = { false },
         _ visit: (SidecarKey, Result<SidecarEnvelope?, Error>) throws -> Void
     ) throws {
         let decoder = JSONDecoder()
         for key in keys {
+            if shouldStop() { throw CorpusWalkStopped() }
             let outcome = outcomes[key] ?? .missing
             let result = Result { try decode(outcome, for: key, decoder: decoder) }
             try visit(key, result)
