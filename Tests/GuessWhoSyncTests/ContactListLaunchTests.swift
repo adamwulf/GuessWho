@@ -210,6 +210,34 @@ struct ContactListLaunchTests {
         let second = await launch(world, sync: sync) { $0.sortOrder = .lastViewed }
         #expect(second.provisionalNames == ["Cy Carter", "Ann Adams", "Bob Brown"])
         #expect(Self.flatten(try #require(second.provisional)) == Self.flatten(second.final))
+        // The walk started at prefetch time served both the paint and the
+        // reload's projection: one walk, used once.
+        #expect(second.repository.earlyWalkUseCount == 1)
+    }
+
+    @Test("A sidecar change before the launch reload stops the launch walk; the reload walks again")
+    func sidecarChangeStopsTheLaunchWalk() async throws {
+        let world = await World()
+        let sync = GuessWhoSync(contacts: world.store, events: InMemoryEventStore(),
+                                sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+                                       now: Date(timeIntervalSince1970: 2_000_000))
+        _ = await launch(world, sync: sync)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, sync: sync, notificationCenter: center,
+                                            listCache: world.cache)
+        repository.sortOrder = .lastViewed
+        repository.prefetchForLaunch()
+        #expect(repository.pendingEarlyWalk != nil)
+        center.post(name: .guessWhoSidecarsDidChange, object: nil)
+        // The repository hops to the main actor to schedule the refresh, which
+        // advances the refresh generation and so retires the launch walk.
+        for _ in 0..<100 where repository.pendingEarlyWalk != nil { await Task.yield() }
+        #expect(repository.pendingEarlyWalk == nil)
+        await repository.reload()
+        // The reload walked for itself and its projection is in place.
+        #expect(repository.earlyWalkUseCount == 1)
+        #expect(repository.people.first?.localID == "C")
     }
 
     @Test("A search during the paint matches the row's names, not its emails")

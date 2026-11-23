@@ -567,6 +567,18 @@ public final class ContactsRepository: NSObject {
     /// denied permission or a transient Contacts failure.
     @discardableResult
     public func reload() async -> ContactsRepositoryReloadOutcome {
+        // The sidecar walk `prefetchForLaunch()` started, unless a sidecar
+        // change has stopped it since: this reload adopts it as its early
+        // walk. Taken out of `pendingEarlyWalk` first so the generation bump
+        // below doesn't stop it.
+        var adoptedLaunchWalk: EarlyProjectionWalk?
+        if let launchWalk = listCacheState.launchWalk {
+            listCacheState.launchWalk = nil
+            if let pending = pendingEarlyWalk, pending.stop === launchWalk.stop {
+                adoptedLaunchWalk = launchWalk
+                pendingEarlyWalk = nil
+            }
+        }
         // A full reload participates in the shared sidecar-refresh generation
         // scheme (see `refreshGeneration`): it advances the token up front —
         // superseding any older in-flight reload AND any queued sidecar delta —
@@ -614,7 +626,19 @@ public final class ContactsRepository: NSObject {
         // The sidecar corpus walk reads no Contacts data, so it runs while
         // Contacts answers instead of after; see `EarlyProjectionWalk`.
         let walkReport = ReloadWalkReport(earlyWalk: sync == nil ? "none" : "superseded")
-        let earlyWalk = startEarlyProjectionWalk(report: walkReport)
+        let earlyWalk: EarlyProjectionWalk?
+        if let adoptedLaunchWalk {
+            let walk = EarlyProjectionWalk(
+                task: adoptedLaunchWalk.task,
+                startedAtWriteGeneration: adoptedLaunchWalk.startedAtWriteGeneration,
+                stop: adoptedLaunchWalk.stop,
+                report: walkReport
+            )
+            pendingEarlyWalk = walk
+            earlyWalk = walk
+        } else {
+            earlyWalk = startEarlyProjectionWalk(report: walkReport)
+        }
         // A launch with a cached People list paints it now, while the full
         // fetch (already started by `prefetchForLaunch()`) runs.
         if !hasCompletedInitialLoad, let launchProvisional = listCacheState.launchProvisional {
@@ -629,7 +653,12 @@ public final class ContactsRepository: NSObject {
         }
         var historyToken: Data?
         do {
-            let fetched = try await contactsStore.fetchAllWithHistoryToken()
+            // The launch reload may take a launch prefetch that finished
+            // before it got here (see `fetchAllForLaunch()`); later reloads
+            // always fetch.
+            let fetched = hasCompletedInitialLoad
+                ? try await contactsStore.fetchAllWithHistoryToken()
+                : try await contactsStore.fetchAllForLaunch()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
             setContacts(fetched.contacts)
@@ -864,6 +893,14 @@ public final class ContactsRepository: NSObject {
             }
             listCacheState.launchProvisional = launch
             provisional = launch
+            // The cached paint waits for the sidecar walk (timestamps and link
+            // counts), so start it now rather than when the launch reload
+            // starts after scene setup; that reload adopts it. A sidecar change
+            // before then stops it, and the reload walks as before.
+            if sync != nil, pendingEarlyWalk == nil {
+                listCacheState.launchWalk = startEarlyProjectionWalk(
+                    report: ReloadWalkReport(earlyWalk: "superseded"))
+            }
         }
         return Task.detached(priority: .userInitiated) { [provisional] in
             _ = await provisional?.value

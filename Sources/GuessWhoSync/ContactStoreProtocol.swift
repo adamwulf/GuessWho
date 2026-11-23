@@ -141,6 +141,12 @@ public protocol ContactStoreProtocol: Actor {
     /// where the store has one.
     func fetchAllWithHistoryToken() async throws -> ContactFetchResult
 
+    /// The launch reload's fetch: `fetchAllWithHistoryToken()`, except that a
+    /// store with a single-flight may hand back the launch prefetch's result
+    /// when that fetch finished before this call, alone, with no store change
+    /// signalled since it began. Used once, by the first reload.
+    func fetchAllForLaunch() async throws -> ContactFetchResult
+
     /// The change history since `token`, for proving a cached list current.
     /// Unlike `changes(since:)` it INCLUDES GuessWho's own writes: the cache
     /// predates them, so they must replay. `requiresFullReload` means the
@@ -183,6 +189,10 @@ public extension ContactStoreProtocol {
 
     func fetchAllWithHistoryToken() async throws -> ContactFetchResult {
         ContactFetchResult(contacts: try await fetchAll(), historyToken: nil)
+    }
+
+    func fetchAllForLaunch() async throws -> ContactFetchResult {
+        try await fetchAllWithHistoryToken()
     }
 
     func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {

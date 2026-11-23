@@ -62,6 +62,9 @@ final class ContactListCacheState {
     /// The launch pipeline started by `prefetchForLaunch()`, until the first
     /// reload takes it.
     var launchProvisional: Task<[Contact]?, Never>?
+    /// The sidecar walk `prefetchForLaunch()` started, until the first reload
+    /// adopts it (`ContactsRepository.EarlyProjectionWalk`).
+    var launchWalk: ContactsRepository.EarlyProjectionWalk?
     /// The rows on screen before the first full fetch lands; nil after.
     var provisional: ProvisionalContactList?
     /// The last snapshot write, so writes land in order.

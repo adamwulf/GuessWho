@@ -59,6 +59,13 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// isolation is the lock.
     private var storeChangeGeneration: UInt64 = 0
 
+    /// The launch prefetch's result when it finished before the launch reload
+    /// asked (`fetchAllForLaunch()`), with the store-change generation its
+    /// flight began under. Kept only until the launch reload asks once
+    /// (`launchFetchClaimed`), and dropped by a store change.
+    private var unclaimedLaunchFetch: (result: ContactFetchResult, startGeneration: UInt64)?
+    private var launchFetchClaimed = false
+
     /// Routes contact-save failure breadcrumbs through swift-log. With the app's
     /// logging backend bootstrapped these land in `<AppGroup>/Logs/app.log` (and
     /// echo to the OS console); under `swift test` (no bootstrap) they fall back
@@ -255,6 +262,28 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         try await fetchAllWithHistoryToken().contacts
     }
 
+    /// The launch reload's fetch. The launch prefetch can finish before the
+    /// launch reload asks — a cold launch's scene setup (~350 ms on the
+    /// benchmark simulator) can outlast the whole fetch — and the reload then
+    /// found no flight to join and fetched a second time. This hands it that
+    /// finished result instead, but only when no store change was signalled
+    /// since the prefetch's flight began: the same rule a caller joining a
+    /// flight still in progress follows. One use; afterwards, and for every
+    /// other caller, it is `fetchAllWithHistoryToken()`.
+    public func fetchAllForLaunch() async throws -> ContactFetchResult {
+        launchFetchClaimed = true
+        if let unclaimed = unclaimedLaunchFetch {
+            unclaimedLaunchFetch = nil
+            if unclaimed.startGeneration == storeChangeGeneration {
+                Self.fetchLog.info("full contact fetch reused", metadata: [
+                    "contacts": .stringConvertible(unclaimed.result.contacts.count),
+                ])
+                return unclaimed.result
+            }
+        }
+        return try await fetchAllWithHistoryToken()
+    }
+
     /// The one full unified enumeration, with the change-history token read
     /// on the work queue immediately before it. The queue is serial, so the
     /// contacts reflect every change before the token. `fetchAll()` shares
@@ -317,6 +346,11 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
             let result = try await flight.task.value
             if let current = inFlightFetchAll, current.id == flight.id {
                 inFlightFetchAll = nil
+                // A flight nobody joined, before the launch reload has asked:
+                // the launch prefetch finished first. Keep it for that reload.
+                if !launchFetchClaimed, current.callerCount == 1 {
+                    unclaimedLaunchFetch = (result, current.startGeneration)
+                }
                 let elapsedNanos = DispatchTime.now().uptimeNanoseconds - current.startedAt
                 Self.fetchLog.info(
                     "full contact fetch finished",
@@ -364,6 +398,7 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// (dispatched through the protocol) would silently no-op. It never suspends.
     public func invalidateInFlightFetchAll() async {
         storeChangeGeneration &+= 1
+        unclaimedLaunchFetch = nil
         if let flight = inFlightFetchAll {
             Self.fetchLog.info(
                 "full contact fetch invalidated",

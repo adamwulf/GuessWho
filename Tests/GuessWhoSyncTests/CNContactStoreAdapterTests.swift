@@ -413,6 +413,56 @@ struct CNContactStoreAdapterTests {
         #expect(repository.contacts.first?.givenName == "Snapshot 1")
     }
 
+    /// A cold launch's scene setup can outlast the whole prefetch, so the
+    /// launch reload arrives after the flight finished and has nothing to
+    /// join. It takes that finished result instead of fetching again — once.
+    @Test
+    func theLaunchFetchReusesAPrefetchThatAlreadyFinished() async throws {
+        let spy = BlockingFetchAllSpy(blockFirstFetch: false)
+        let adapter = CNContactStoreAdapter(fetchAllWork: { _, keys in spy.fetch(keys: keys) })
+
+        let prefetched = try await adapter.fetchAllWithHistoryToken()
+        let launch = try await adapter.fetchAllForLaunch()
+        #expect(spy.fetchCount == 1)
+        #expect(await adapter.startedFetchAllCountForTesting == 1)
+        #expect(launch.contacts == prefetched.contacts)
+
+        // One use: asking again, or any later fetch, reads afresh.
+        let again = try await adapter.fetchAllForLaunch()
+        #expect(spy.fetchCount == 2)
+        #expect(again.contacts.first?.givenName == "Snapshot 2")
+        _ = try await adapter.fetchAllWithHistoryToken()
+        _ = try await adapter.fetchAllForLaunch()
+        #expect(spy.fetchCount == 4)
+    }
+
+    /// A store change after the prefetch began makes its result stale for the
+    /// launch reload, exactly as it would for a caller joining a live flight.
+    @Test
+    func aStoreChangeAfterThePrefetchMakesTheLaunchFetchReadAfresh() async throws {
+        let spy = BlockingFetchAllSpy(blockFirstFetch: false)
+        let adapter = CNContactStoreAdapter(fetchAllWork: { _, keys in spy.fetch(keys: keys) })
+
+        _ = try await adapter.fetchAllWithHistoryToken()
+        await adapter.invalidateInFlightFetchAll()
+        let launch = try await adapter.fetchAllForLaunch()
+        #expect(spy.fetchCount == 2)
+        #expect(launch.contacts.first?.givenName == "Snapshot 2")
+    }
+
+    /// The first reload asks through `fetchAllForLaunch()`; it neither keeps
+    /// a result for later nor hands one to a later reload.
+    @Test @MainActor
+    func onlyTheFirstReloadCanReuseAFinishedFetch() async throws {
+        let spy = BlockingFetchAllSpy(blockFirstFetch: false)
+        let adapter = CNContactStoreAdapter(fetchAllWork: { _, keys in spy.fetch(keys: keys) })
+        let repository = ContactsRepository(contacts: adapter, notificationCenter: NotificationCenter())
+        await repository.reload()
+        await repository.reload()
+        #expect(spy.fetchCount == 2)
+        #expect(repository.contacts.first?.givenName == "Snapshot 2")
+    }
+
     @Test @MainActor
     func initialLoadWaiterResumesOnlyAfterWinningReloadPublishes() async {
         let spy = BlockingFetchAllSpy()
