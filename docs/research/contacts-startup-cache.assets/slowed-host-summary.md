@@ -37,7 +37,8 @@ differences below as the cache's effect; the overall medians mix in load drift.
   - The favorites read timed out twice: "Favorites file coordination timed out after 1.0s",
     `GuessWhoSync.FavoritesStore`, `op="favorites read failed"`.
   - The Favorites list stayed empty (rows=0) for the whole launch, so the run hit the bench timeout.
-  - Its log is kept as `favorites-cold-A-1-FAILED-favorites-read-timeout.log`, and a 4th A launch replaced it.
+  - Its log was set aside as `favorites-cold-A-1-FAILED-favorites-read-timeout.log` (deleted with the other
+    raw logs), and a 4th A launch replaced it.
   - The same timeout hit 8 of the 19 cold launches (People A1, B1, B3; Organizations A2, A3, B2, B3; plus this
     one) and 0 of 36 warm launches. On a slow, cold-booted device, Favorites can come up empty for the whole
     launch.
@@ -56,8 +57,7 @@ differences below as the cache's effect; the overall medians mix in load drift.
   - In cold launches it depends on how slow that launch's fetch was. For example, People cold B1's fetch
     ended about 2.9 s after its cached frame.
 
-Raw logs (not committed): `bench-logs/slowed/` in the cache-bench worktree
-(`/Users/adamwulf/Developer/swift/GuessWho/.itsybitsy/agents/cache-bench/repo/bench-logs/slowed/`).
+Raw logs: not committed, and deleted with the benchmark simulator after the run.
 Per-build parser tables: `slowed-host-<tab>-<warm|cold>-<baseline|cache>.md`. Regenerate everything with
 `python3 -I slowed_host_pairs.py ../startup-contacts-load.assets/parse_startup_logs.py <log-dir> .`
 

@@ -234,6 +234,7 @@ From the cached paint until the full fetch lands:
   those pages read the full cache.
 - Swipe-to-delete and row context menus wait for the full record, as on a row
   that doesn't resolve.
+- One deferred opening at a time: a later pick, or leaving the list, cancels it.
 - Groups, tags, notes and favorites data are unaffected: they don't read the
   cached rows.
 
@@ -252,5 +253,109 @@ From the cached paint until the full fetch lands:
 
 ## 8. Measurements
 
-Pending: the dedicated-simulator baseline and after runs for all three launch
-destinations (Favorites, the default; People; Organizations).
+All on the dedicated simulator `GuessWho-StartupBench-Cache` (iPhone 17, iOS
+27.2), seeded from inside the simulator by the existing simulator-only seeder:
+3,006 contacts, 1,937 with a photo. Release builds with
+`CLANG_COVERAGE_MAPPING=NO`, name sort, the default filters. Times are medians,
+in ms after `app_delegate_init` unless marked. The raw tables are in
+[`contacts-startup-cache.assets/`](contacts-startup-cache.assets/).
+
+### 8.1 Launch milestones
+
+Three times per launch, all from `app_delegate_init`:
+
+- **first rows**: the list's first populated frame (cached rows for the cache
+  build);
+- **photos ready**: every visible row with a photo shows one (a seed for the
+  cache build);
+- **full data**: the first frame of rows from the full fetch (for the baseline,
+  the same frame as first rows).
+
+**Slowed host, interleaved A/B (the final build).**
+[`slowed-host-summary.md`](contacts-startup-cache.assets/slowed-host-summary.md).
+
+- Builds: A = `ead02c2` (main + measurement hooks) and B = `c042ecb`.
+- Order: warm in blocks A1, B1, A2, B2 (1 discarded + 3 launches each); cold in
+  launches A, B, A, B, A, B (simulator reboot each). The B−A columns are
+  medians of paired differences; `mapMs` is each build's overall median.
+- The host was throttled and loaded through the run: load average 4 → 246,
+  `kernel_task` at 79%, under 1.3 GB free. `app_delegate_init` ran
+  1,700–3,500 ms against ~1,100 normally, and the in-process `mapMs` 17–55 ms
+  against ~12.
+- So absolute times are ~2–3× a normal machine's. The cache's saving scales
+  with the fetch's time, so on a normal machine the absolute gains are smaller.
+- A pair is flagged when its `mapMs` moved more than 1.5× between A and B,
+  meaning the load changed within the pair.
+
+| Tab | Launch | Pairs (flagged) | First rows B−A (B/A) | Photos ready B−A (B/A) | Full data B−A (B/A) | `mapMs` A / B |
+|---|---|---|---|---|---|---|
+| **Favorites** | warm | 2 (1) | +14 (1.03); unflagged pair −76 | −57 (0.86); unflagged −144 | +191 (1.55); unflagged +26 | 18 / 29 |
+| **Favorites** | cold | 3 (2) | −356 (0.79) | −483 (0.74) | −299 (0.83) | 35 / 27 |
+| People | warm | 2 (0) | −3 (0.99) | −89 (0.85) | +118 (1.23) | 32 / 32 |
+| People | cold | 3 (1) | −1,289 (0.61) | −1,419 (0.59) | −5 (1.00) | 34 / 32 |
+| Organizations | warm | 2 (0) | −55 (0.89) | −88 (0.83) | +5 (1.01) | 32 / 29 |
+| Organizations | cold | 3 (0) | −960 (0.67) | −1,001 (0.67) | −129 (0.93) | 39 / 31 |
+
+- Every B launch painted from the cache (27 of 27, outcome `used`). Every tab
+  showed all 6 visible photos as seeds in the cached frame.
+- The launch proof cost ~35 ms warm (history read ~23) and 48–59 ms cold.
+- A fetched all contacts twice in 6 of its 9 cold launches; B always fetched
+  once. So the cold gains in first rows combine the cache and the double-fetch
+  fix (§8.3); a build with only the fix would recover part of them.
+- **Full data arrives later on warm launches.** In 4 of the 5 unflagged warm
+  pairs it came 26–143 ms later (the fifth −36). The proof runs ahead of the
+  fetch on the adapter's queue, and the cached paint and seed decodes take
+  main-thread time before the fetched rows publish.
+- The cached rows showed for 55–265 ms on warm launches before the full data
+  replaced them.
+- The "Favorites file coordination timed out after 1.0s" read failure (both
+  builds, 8 of 19 cold launches, none warm) left one baseline launch's
+  Favorites list empty for the whole launch. It is pre-existing and outside
+  this change.
+
+**Normal host, warm, an earlier build (`840ad31`), not interleaved.** Against
+the fast-host baseline (`baseline-*-warm.md`), medians of 5 launches:
+
+| Tab | First rows (baseline → cache) | Photos ready | Full data |
+|---|---|---|---|
+| **Favorites** | 243 → 155 (−88) | — (that build's Favorites seeds were missing; fixed since) | 243 → 236 (−7) |
+| People | 277 → 258 (−19) | 344 → 260 (−85) | 277 → 319 (+42) |
+| Organizations | 241 → 245 (+4) | 267 → 247 (−21) | 241 → 269 (+28) |
+
+On a normal host, then, warm launches gain most on Favorites (the default
+screen) and on photos, and pay ~30–40 ms in time to full data on People and
+Organizations.
+
+### 8.2 Change-history costs
+
+From [`history-experiments.md`](contacts-startup-cache.assets/history-experiments.md)
+(`--bench-history-experiments`, `StartupBenchmark+History.swift`):
+
+| Read | ms |
+|---|---|
+| `currentHistoryToken` | 0.1–0.2 |
+| history since a token, nothing changed | 10–16 |
+| history since a token, 5 contacts changed | 16–21 |
+| history since a token, 50 contacts changed | 16–25 (2 of 6 tries ~220) |
+| one batched re-read of 50 contacts, all 27 keys | 10–13 (1 try ~220) |
+
+The history is coalesced per contact: a token spanning 165 edits of 50
+contacts returns 50 events, so a launch's catch-up costs scale with the number of
+contacts changed while GuessWho was closed, not with the number of edits.
+
+### 8.3 The store's speed changes the size of the win
+
+Partway through the work the simulator's Contacts store got 4–10× faster and
+stayed fast across reboots: the full fetch's `storeMs` fell from ~830 to
+~165–180 ms warm, and a single photo read from ~185 to ~14 ms. It happened
+after the store's first external edits (the history experiments), so the old
+~830 ms was an artifact of a freshly seeded store, not a property of 3,006
+contacts. Every number in §8.1 comes from the store's fast state (the slowed
+host slowed the CPU, not the store's state).
+The cache takes the full fetch off the first paint, so its saving is roughly
+the fetch's time: large on a slow store, a few tens of ms on a fast warm one.
+
+The baseline runs also showed a pre-existing cold-launch double fetch: in 5 of
+9 cold launches the prefetch finished before the launch reload asked, and the
+reload fetched all 3,006 contacts a second time. `fetchAllForLaunch()` now takes
+the finished prefetch (§4), for every launch, cached or not.
