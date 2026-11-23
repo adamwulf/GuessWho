@@ -396,6 +396,29 @@ struct StartupLoadBatchingTests {
         #expect(repository.people.map(\.localID) == ["zoe", "amy"])
     }
 
+    // MARK: - Launch prefetch
+
+    @Test
+    func theLaunchPrefetchFetchesOnlyWhenAccessIsAlreadyGranted() async {
+        for (status, expectedFetches) in [
+            (StoreAuthorizationStatus.authorized, 1),
+            (.notDetermined, 0),
+            (.denied, 0),
+            (.restricted, 0),
+        ] {
+            let store = BatchCountingContactStore(InMemoryContactStore(contacts: [Contact(localID: "a")]))
+            await store.setAuthorizationStatus(status)
+            let repository = ContactsRepository(contacts: store, notificationCenter: NotificationCenter())
+
+            await repository.prefetchForLaunch().value
+
+            #expect(await store.fetchAllCalls == expectedFetches, "status \(status)")
+            // The prefetch never publishes; only the reload does.
+            #expect(repository.contacts.isEmpty)
+            #expect(!repository.hasCompletedInitialLoad)
+        }
+    }
+
     // MARK: - List sort with precomputed keys
 
     @Test
@@ -511,7 +534,15 @@ actor BatchCountingContactStore: ContactStoreProtocol {
         return try await inner.loadThumbnailImageData(localID: localID)
     }
 
-    func fetchAll() async throws -> [Contact] { try await inner.fetchAll() }
+    private(set) var fetchAllCalls = 0
+    func setAuthorizationStatus(_ status: StoreAuthorizationStatus) async {
+        await inner.setAuthorizationStatus(status)
+    }
+
+    func fetchAll() async throws -> [Contact] {
+        fetchAllCalls += 1
+        return try await inner.fetchAll()
+    }
     func save(_ contact: Contact) async throws { try await inner.save(contact) }
     func delete(localID: String) async throws { try await inner.delete(localID: localID) }
     func create(_ contact: Contact) async throws -> Contact { try await inner.create(contact) }

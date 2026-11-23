@@ -232,6 +232,10 @@ final class GuessWhoAppDelegate: UIResponder, UIApplicationDelegate {
         // per-guide order, but the same repository holds both.
         AllPlacesSortOrderSetting.restore(into: guidesRepository)
 
+        // Start the Contacts fetch before the scene is built; the reload below
+        // joins it. A no-op until access is granted.
+        contactsRepository.prefetchForLaunch()
+
         // Kick the repositories' initial fetch so the UIKit list
         // controllers have data ready when the user picks a tab. Runs
         // even when access has not been granted yet — fetches return

@@ -738,6 +738,33 @@ public final class ContactsRepository: NSObject {
         Self.reloadLog.info("contacts reload phases", metadata: metadata)
     }
 
+    /// Start the launch's full Contacts fetch now, before the app builds its
+    /// scene, when access is already granted. The fetch runs off the main
+    /// actor; the launch `reload()` a moment later calls the store's
+    /// `fetchAll()` again, and `CNContactStoreAdapter` joins it to this fetch
+    /// instead of starting another (its single-flight). The scene setup in
+    /// between used to delay the fetch's start by ~70 ms warm and up to
+    /// ~470 ms cold on the benchmark simulator. Nothing is fetched before
+    /// access is granted, so a first launch's permission prompt still comes
+    /// first. The result is discarded here — the reload owns publication — and
+    /// a contact change in between makes the reload fetch afresh (the
+    /// adapter's store-change generation). A store without a single-flight
+    /// simply fetches twice. Returns the task so a test can await it.
+    @discardableResult
+    public func prefetchForLaunch() -> Task<Void, Never> {
+        let store = contactsStore
+        let log = Self.reloadLog
+        return Task.detached(priority: .userInitiated) {
+            guard await store.contactsAuthorizationStatus() == .authorized else { return }
+            do {
+                _ = try await store.fetchAll()
+            } catch {
+                // The reload's own fetch reports and records the failure.
+                log.notice("launch contacts prefetch failed", metadata: error.logMetadata())
+            }
+        }
+    }
+
     /// Suspend a cold-cache consumer until the first winning direct reload has
     /// either published or failed. Registering the continuation on this
     /// MainActor-isolated repository closes the check/register race: the reload
