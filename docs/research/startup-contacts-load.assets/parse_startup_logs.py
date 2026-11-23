@@ -141,6 +141,11 @@ def parse_run(path):
         listed = metrics.get(f"milestone: {name}_first_populated_frame (ms since process start)")
         if init is not None and listed is not None:
             metrics[f"derived: app init -> {name} first populated frame ms"] = listed - init
+        # Builds with the startup cache: the first rows from the full fetch
+        # (the populated frame above is then the cached rows).
+        loaded = metrics.get(f"milestone: {name}_first_loaded_frame (ms since process start)")
+        if init is not None and loaded is not None:
+            metrics[f"derived: app init -> {name} first loaded frame ms"] = loaded - init
     verified = metrics.get("photos: visible thumbnails verified (ms since process start)")
     if init is not None and verified is not None:
         metrics["derived: app init -> visible thumbnails verified ms"] = verified - init
