@@ -237,6 +237,93 @@ struct ContactListLaunchTests {
         #expect(repository.peopleSectionIDs.flatMap(\.1).count == 1) // the email matches once loaded
     }
 
+    // MARK: - Organizations and Favorites
+
+    static let acmeUUID = "dddddddd-dddd-dddd-dddd-dddddddddddd"
+    static let annUUID = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+    static var organizationBook: [Contact] {
+        var ann = person("A", "Ann", "Adams", uuid: annUUID)
+        ann.departmentName = "Sales"
+        var bob = person("B", "Bob", "Brown")
+        bob.departmentName = "Ops"
+        var cy = person("C", "Cy", "Carter")
+        cy.organizationName = "Initech"
+        return [
+            ann, bob, cy,
+            Contact(localID: "ORG", contactType: .organization, organizationName: "Acme",
+                    urlAddresses: [LabeledValue(label: "", value: "\(SidecarKey.guessWhoContactURLPrefix)\(acmeUUID)")]),
+            Contact(localID: "G", contactType: .organization, organizationName: "Globex"),
+        ]
+    }
+
+    static let favorites = [
+        Favorite(kind: .contact, id: annUUID, addedAt: Date(timeIntervalSince1970: 1)),
+        Favorite(kind: .department,
+                 id: DepartmentFavoriteKey(organizationGuessWhoID: acmeUUID, department: "sales").favoriteID,
+                 addedAt: Date(timeIntervalSince1970: 2)),
+        Favorite(kind: .contact, id: acmeUUID, addedAt: Date(timeIntervalSince1970: 3)),
+    ]
+
+    static func describe(_ items: [FavoriteListItem]) -> [String] {
+        items.map { item in
+            switch item.kind {
+            case .contact: return item.contact?.displayName ?? "unavailable"
+            case .department:
+                return item.department.map { "\($0.department) @ \($0.organization.displayName)" } ?? "unavailable"
+            default: return "other"
+            }
+        }
+    }
+
+    @Test("Organizations (records and phantoms) paint from the cache exactly as fetched")
+    func organizationsPaintFromCache() async throws {
+        let world = await World(contacts: Self.organizationBook)
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: center, listCache: world.cache)
+        var provisional: [String] = []
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated {
+                provisional = repository.organizationRowSectionIDs.flatMap { title, rows in rows.map { "\(title):\($0)" } }
+                #expect(repository.phantomOrganizations.map(\.displayName) == ["Initech"])
+            }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        let final = repository.organizationRowSectionIDs.flatMap { title, rows in rows.map { "\(title):\($0)" } }
+        #expect(!provisional.isEmpty)
+        #expect(provisional == final)
+    }
+
+    @Test("Contact and department favorites resolve from the cache only for a list that asks")
+    func favoritesResolveFromCache() async throws {
+        let world = await World(contacts: Self.organizationBook)
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: center, listCache: world.cache)
+        var painted: [String] = []
+        var unasked: [String] = []
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated {
+                painted = Self.describe(repository.favoriteListItems(
+                    from: Self.favorites, event: { _ in nil }, includingProvisionalContacts: true))
+                unasked = Self.describe(repository.favoriteListItems(from: Self.favorites, event: { _ in nil }))
+            }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(painted == ["Ann Adams", "Sales @ Acme", "Acme"])
+        #expect(unasked == ["unavailable", "unavailable", "unavailable"])
+        let final = Self.describe(repository.favoriteListItems(
+            from: Self.favorites, event: { _ in nil }, includingProvisionalContacts: true))
+        #expect(final == painted)
+    }
+
     // MARK: - Fallbacks
 
     @Test("A reset history paints nothing, wipes the cache, and saves afresh")

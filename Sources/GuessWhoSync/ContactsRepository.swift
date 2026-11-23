@@ -4443,19 +4443,28 @@ public final class ContactsRepository: NSObject {
     /// referent resolved — an unresolvable favorite projects nil payloads (the
     /// list's "unavailable" state) instead of vanishing, so the row stays
     /// selectable and un-favoritable.
+    ///
+    /// `includingProvisionalContacts`: a list that paints the launch's cached
+    /// rows (the Favorites list, the Mac sidebar) passes true, and while that
+    /// list is showing (`isShowingProvisionalContacts`) contact and department
+    /// favorites resolve against it. Its contacts carry only a row's values,
+    /// so anything else must leave this false.
     public func favoriteListItems(
         from favorites: [Favorite],
         event: (String) -> Event?,
         guide: (String) -> MapsGuide? = { _ in nil },
-        place: (String) -> MapsPlace? = { _ in nil }
+        place: (String) -> MapsPlace? = { _ in nil },
+        includingProvisionalContacts: Bool = false
     ) -> [FavoriteListItem] {
-        favorites.map { favorite in
+        let provisional = includingProvisionalContacts && isShowingProvisionalContacts
+            ? listCacheState.provisional : nil
+        return favorites.map { favorite in
             switch favorite.kind {
             case .contact:
                 FavoriteListItem(
                     id: FavoriteListItem.ID(favorite.stableID),
                     kind: favorite.kind,
-                    contact: contact(guessWhoID: favorite.id)
+                    contact: provisional?.contact(guessWhoID: favorite.id) ?? contact(guessWhoID: favorite.id)
                 )
             case .event:
                 FavoriteListItem(
@@ -4485,7 +4494,7 @@ public final class ContactsRepository: NSObject {
                 FavoriteListItem(
                     id: FavoriteListItem.ID(favorite.stableID),
                     kind: favorite.kind,
-                    department: resolveDepartmentFavorite(favorite.id)
+                    department: resolveDepartmentFavorite(favorite.id, provisional: provisional)
                 )
             }
         }
@@ -4502,11 +4511,26 @@ public final class ContactsRepository: NSObject {
     ///
     /// Matching against the LIVE department also restores the user's
     /// capitalization, which the lowercased stored key had flattened.
-    private func resolveDepartmentFavorite(_ favoriteID: String) -> DepartmentFavorite? {
+    ///
+    /// With `provisional`, the organization and its people come from the
+    /// launch's cached rows instead.
+    private func resolveDepartmentFavorite(
+        _ favoriteID: String,
+        provisional: ProvisionalContactList? = nil
+    ) -> DepartmentFavorite? {
         guard let key = DepartmentFavoriteKey(favoriteID: favoriteID) else { return nil }
-        guard let organization = contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
-        guard let liveName = departments(in: organization).first(where: { key.matches(department: $0) })
-        else { return nil }
+        let organization: Contact
+        let departmentNames: [String]
+        if let provisional {
+            guard let cached = provisional.contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
+            organization = cached
+            departmentNames = departments(inOrganizationNamed: cached.displayName, among: provisional.contacts)
+        } else {
+            guard let live = contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
+            organization = live
+            departmentNames = departments(in: live)
+        }
+        guard let liveName = departmentNames.first(where: { key.matches(department: $0) }) else { return nil }
         return DepartmentFavorite(organization: organization, department: liveName)
     }
 
@@ -5322,14 +5346,19 @@ public final class ContactsRepository: NSObject {
     /// While the provisional list is showing (`isShowingProvisionalContacts`)
     /// the rows come from it, through the same search, filter and sort; a
     /// search then matches only the fields a row carries (names,
-    /// organization, job title) until the full fetch lands.
+    /// organization, job title, department) until the full fetch lands.
     public var peopleSectionIDs: [(String, [ContactID])] {
-        guard isShowingProvisionalContacts, let provisional = listCacheState.provisional else {
-            return sectionedIDs(people)
-        }
-        return sectionedIDs(filtered(provisional.contacts, matching: peopleSearch, where: {
+        sectionedIDs(filtered(listSource, matching: peopleSearch, where: {
             $0.contactType == .person && matchesLinkFilter(peopleFilter, contact: $0)
         }))
+    }
+
+    /// The contacts the painted lists (People, Organizations, Favorites) read:
+    /// the launch's cached rows while they are showing, else `contacts`. Only
+    /// those lists' projections may read it — its contacts can be partial.
+    private var listSource: [Contact] {
+        guard isShowingProvisionalContacts, let provisional = listCacheState.provisional else { return contacts }
+        return provisional.contacts
     }
 
     /// Organization rows addressed by `ContactID`, sectioned A–Z. Mirrors
@@ -5350,11 +5379,12 @@ public final class ContactsRepository: NSObject {
     /// ignored, and equal names (case-insensitive) collapse to one phantom.
     /// Returned sorted by `key` for a deterministic order. Under the Linked
     /// filter nothing qualifies: a phantom has no record, so it can hold no link.
-    /// See `PhantomOrganization`.
+    /// See `PhantomOrganization`. It is the Organizations list's projection, so
+    /// while the launch's cached rows are showing it is computed from them.
     public var phantomOrganizations: [PhantomOrganization] {
         // A phantom holds no link, so the Linked filter excludes every phantom.
         guard organizationsFilter != .linked else { return [] }
-        return phantomOrganizations(matching: organizationsSearch)
+        return phantomOrganizations(matching: organizationsSearch, in: listSource)
     }
 
     /// Every phantom organization whose name matches `query` (blank = all),
@@ -5364,18 +5394,22 @@ public final class ContactsRepository: NSObject {
     /// single-key lookup use it so the list's transient search/filter state can
     /// never leak into them.
     public func phantomOrganizations(matching query: String) -> [PhantomOrganization] {
+        phantomOrganizations(matching: query, in: contacts)
+    }
+
+    private func phantomOrganizations(matching query: String, in source: [Contact]) -> [PhantomOrganization] {
         // Names that already have a real organization record are NOT phantoms.
         // Precompute the record-name set once (O(n)) so the per-person check is
         // O(1) rather than a nested `organizationContact(named:)` scan.
         let recordKeys = Set(
-            contacts.lazy
+            source.lazy
                 .filter { $0.contactType == .organization }
                 .map { self.normalizedOrgKey($0.displayName) }
         )
 
         var counts: [String: Int] = [:]          // key → associated people
         var spellings: [String: Set<String>] = [:] // key → distinct display spellings
-        for person in contacts where person.contactType == .person {
+        for person in source where person.contactType == .person {
             let key = normalizedOrgKey(person.organizationName)
             guard !key.isEmpty, !recordKeys.contains(key) else { continue }
             let spelling = person.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5418,9 +5452,13 @@ public final class ContactsRepository: NSObject {
     /// sort/section keys: the real record, or a name-only synthesized org for a
     /// phantom. Phantoms have no timestamps, so under a time order they land in
     /// "Earlier"; under a name order they interleave with records by name.
+    /// While the launch's cached rows are showing, both come from them.
     public var organizationRowSectionIDs: [(String, [OrganizationRow])] {
         var items: [(row: OrganizationRow, keyContact: Contact)] = []
-        for org in organizations {
+        let records = filtered(listSource, matching: organizationsSearch, where: {
+            $0.contactType == .organization && matchesLinkFilter(organizationsFilter, contact: $0)
+        })
+        for org in records {
             items.append((.record(ContactID(contact: org)), org))
         }
         for phantom in phantomOrganizations {
@@ -5653,9 +5691,13 @@ public final class ContactsRepository: NSObject {
     /// the organization's display name. Inferred association only (no sidecar
     /// link), people only, sorted by display name.
     public func contactsAssociated(withOrganizationNamed name: String) -> [Contact] {
+        contactsAssociated(withOrganizationNamed: name, among: contacts)
+    }
+
+    private func contactsAssociated(withOrganizationNamed name: String, among source: [Contact]) -> [Contact] {
         let needle = normalizedOrgKey(name)
         guard !needle.isEmpty else { return [] }
-        return contacts
+        return source
             .filter { person in
                 person.contactType == .person &&
                     normalizedOrgKey(person.organizationName) == needle
@@ -5677,9 +5719,13 @@ public final class ContactsRepository: NSObject {
     /// The name-based core of `departments(in:)`, so a phantom organization can
     /// list its departments too. Same de-dup + sort contract.
     public func departments(inOrganizationNamed name: String) -> [String] {
+        departments(inOrganizationNamed: name, among: contacts)
+    }
+
+    private func departments(inOrganizationNamed name: String, among source: [Contact]) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
-        for person in contactsAssociated(withOrganizationNamed: name) {
+        for person in contactsAssociated(withOrganizationNamed: name, among: source) {
             let name = person.departmentName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
             result.append(name)

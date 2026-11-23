@@ -25,10 +25,12 @@ struct ContactListSnapshot: Equatable, Sendable {
     var iCloudFingerprint: Data
     var rows: [Row]
 
-    /// One contact's list row: the values a People row, its sort key, its
-    /// section letter, its initials avatar and its subtitle read, and its
-    /// identity. Nothing else — no notes, phones, emails, addresses, dates,
-    /// social profiles, relations or other URLs.
+    /// One contact's list row: the values a People, Organizations or
+    /// Favorites row, its sort key, its section letter, its initials avatar
+    /// and its subtitle read, and its identity. The department is there for a
+    /// favorited department's row (its name, and whether the organization
+    /// still has it). Nothing else — no notes, phones, emails, addresses,
+    /// dates, social profiles, relations or other URLs.
     struct Row: Equatable, Sendable {
         var localID: String
         var contactType: ContactType
@@ -38,6 +40,7 @@ struct ContactListSnapshot: Equatable, Sendable {
         var nickname: String
         var organizationName: String
         var jobTitle: String
+        var departmentName: String
         /// The contact's `guesswho://contact/<uuid>` URLs, in card order, so
         /// the same one wins in `ContactID(contact:)`. Never any other URL.
         var identityURLs: [String]
@@ -51,6 +54,7 @@ struct ContactListSnapshot: Equatable, Sendable {
             nickname: String,
             organizationName: String,
             jobTitle: String,
+            departmentName: String,
             identityURLs: [String]
         ) {
             self.localID = localID
@@ -61,6 +65,7 @@ struct ContactListSnapshot: Equatable, Sendable {
             self.nickname = nickname
             self.organizationName = organizationName
             self.jobTitle = jobTitle
+            self.departmentName = departmentName
             self.identityURLs = identityURLs
         }
 
@@ -75,6 +80,7 @@ struct ContactListSnapshot: Equatable, Sendable {
                 nickname: contact.nickname,
                 organizationName: contact.organizationName,
                 jobTitle: contact.jobTitle,
+                departmentName: contact.departmentName,
                 identityURLs: contact.urlAddresses.map(\.value).filter {
                     SidecarKey.parseGuessWhoContactURL($0) != nil
                 }
@@ -92,6 +98,7 @@ struct ContactListSnapshot: Equatable, Sendable {
                 familyName: familyName,
                 nickname: nickname,
                 jobTitle: jobTitle,
+                departmentName: departmentName,
                 organizationName: organizationName,
                 urlAddresses: identityURLs.map { LabeledValue(label: "", value: $0) },
                 imageDataAvailable: imageDataAvailable
@@ -155,7 +162,8 @@ enum ContactListSnapshotError: Error, Equatable, Sendable {
 ///     row count (LEB128), then per row:
 ///       localID, contact type (UInt8: 0 person, 1 organization),
 ///       flags (UInt8: bit 0 = photo available), given, family, nickname,
-///       organization, job title, identity URL count (LEB128) + URLs
+///       organization, job title, department, identity URL count (LEB128)
+///       + URLs
 ///
 /// Every read is bounds-checked and the payload must be consumed exactly.
 enum ContactListSnapshotCodec {
@@ -217,6 +225,7 @@ enum ContactListSnapshotCodec {
             data.appendString(row.nickname)
             data.appendString(row.organizationName)
             data.appendString(row.jobTitle)
+            data.appendString(row.departmentName)
             data.appendVarint(UInt64(row.identityURLs.count))
             for url in row.identityURLs { data.appendString(url) }
         }
@@ -243,9 +252,10 @@ private struct SnapshotByteReader {
         let token = try readByteString()
         let accounts = try readByteString()
         let iCloud = try readByteString()
-        // Each row takes at least ten bytes (eight empty strings, a type and
-        // the flags), so a count the remaining bytes can't hold is corrupt —
-        // checked before reserving anything.
+        // Each row takes at least ten bytes (the identifier and six names as
+        // empty strings, the type, the flags, and no URLs), so a count the
+        // remaining bytes can't hold is corrupt — checked before reserving
+        // anything.
         let count = try readLength(minimumBytesEach: 10)
         var rows: [ContactListSnapshot.Row] = []
         rows.reserveCapacity(count)
@@ -264,6 +274,7 @@ private struct SnapshotByteReader {
             let nickname = try readString()
             let organization = try readString()
             let jobTitle = try readString()
+            let department = try readString()
             let urlCount = try readLength(minimumBytesEach: 1)
             var urls: [String] = []
             urls.reserveCapacity(urlCount)
@@ -277,6 +288,7 @@ private struct SnapshotByteReader {
                 nickname: nickname,
                 organizationName: organization,
                 jobTitle: jobTitle,
+                departmentName: department,
                 identityURLs: urls
             ))
         }

@@ -33,7 +33,7 @@ struct ContactListSnapshotTests {
             phoneticMiddleName: "PhoneticMiddle",
             phoneticFamilyName: "PhoneticFamily",
             jobTitle: "Engineer",
-            departmentName: "SecretDepartment",
+            departmentName: "SalesDepartment",
             organizationName: "Acme",
             phoneticOrganizationName: "PhoneticAcme",
             note: "private-note-text",
@@ -90,6 +90,7 @@ struct ContactListSnapshotTests {
         #expect(row.nickname == "Kathy")
         #expect(row.organizationName == "Acme")
         #expect(row.jobTitle == "Engineer")
+        #expect(row.departmentName == "SalesDepartment")
         #expect(row.identityURLs == [Self.identityURL])
 
         let shown = row.contact
@@ -101,7 +102,8 @@ struct ContactListSnapshotTests {
         #expect(shown.contactRelations.isEmpty)
         #expect(shown.birthday == nil)
         #expect(shown.middleName.isEmpty)
-        #expect(shown.departmentName.isEmpty)
+        #expect(shown.departmentName == "SalesDepartment")
+        #expect(shown.phoneticGivenName.isEmpty)
         #expect(shown.urlAddresses.map(\.value) == [Self.identityURL])
     }
 
@@ -110,7 +112,7 @@ struct ContactListSnapshotTests {
         let data = ContactListSnapshotCodec.encode(Self.snapshot(rows: [ContactListSnapshot.Row(contact: Self.fullContact())]))
         let forbidden = [
             "private-note-text", "+1 555 0100", "kathy@example.com", "1 Private Street",
-            "https://private.example.com/kathy", "kathy-social", "RelationName", "SecretDepartment",
+            "https://private.example.com/kathy", "kathy-social", "RelationName",
             "PhoneticAcme", "PhoneticGiven", "Formerly", "Middle",
         ]
         for value in forbidden {

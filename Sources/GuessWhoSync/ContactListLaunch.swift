@@ -49,6 +49,11 @@ struct ProvisionalContactList {
         }
         return byLocalID[id.localID]
     }
+
+    /// Same as `ContactsRepository.contact(guessWhoID:)`.
+    func contact(guessWhoID: String) -> Contact? {
+        guessWhoIDToLocalID[guessWhoID.lowercased()].flatMap { byLocalID[$0] }
+    }
 }
 
 /// The repository's bookkeeping for the cache, kept in one stored property.
