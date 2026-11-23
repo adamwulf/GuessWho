@@ -121,7 +121,7 @@ Relaunch, Contacts full access, snapshot present
 
 1. read and verify the snapshot; decode the rows;
 2. compare the iCloud fingerprint and the Contacts accounts fingerprint
-   (`fetchSources()`);
+   (`listSnapshotSources()`);
 3. read the change history since the token — **including GuessWho's own
    writes** (the watcher excludes them because the repository applied them; the
    snapshot predates them, so they must replay);

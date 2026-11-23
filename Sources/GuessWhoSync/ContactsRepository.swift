@@ -1134,11 +1134,9 @@ public final class ContactsRepository: NSObject {
     /// queued after a write lands after it.
     nonisolated private static let listCacheQueue = DispatchQueue(label: "guesswho.contact-list-cache", qos: .utility)
 
-    /// Test seam: wait for every queued snapshot write and seed write or
-    /// removal to land.
-    /// Tests: the launch reload's cached paint has painted or given up. Call
-    /// after `prefetchForLaunch()` with the reload started; this first lets the
-    /// reload take the proof (it does so before its first suspension).
+    /// Test seam: the launch reload's cached paint has painted or given up.
+    /// Call after `prefetchForLaunch()` with the reload started; this first
+    /// lets the reload take the proof (it does so before its first suspension).
     func waitForLaunchPaintForTesting() async {
         while listCacheState.launchPaint == nil, listCacheState.launchProvisional != nil {
             await Task.yield()
@@ -1146,6 +1144,8 @@ public final class ContactsRepository: NSObject {
         await listCacheState.launchPaint?.value
     }
 
+    /// Test seam: wait for every queued snapshot write and seed write or
+    /// removal to land.
     func waitForListCacheWritesForTesting() async {
         await listCacheState.saveTail?.value
         await withCheckedContinuation { continuation in

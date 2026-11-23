@@ -4,8 +4,9 @@
 // the main thread to execute fetches") but not formally Sendable in
 // the Contacts overlay. `@preconcurrency` suppresses the Sendable
 // warnings on the cross-queue captures below; the runtime contract
-// is still met because the actor serializes all access through one
-// dedicated `.userInitiated` queue.
+// is still met because each store instance is used from one dedicated
+// `.userInitiated` serial queue: `store` from `workQueue`, and
+// `launchProofStore` from `launchProofQueue`.
 @preconcurrency import Contacts
 import Foundation
 import Logging
@@ -79,8 +80,9 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// store work without profiling.
     private static let fetchLog = Logger(label: "sync.contact-fetch")
 
-    /// Dedicated serial queue that runs every blocking CNContactStore call,
-    /// pinned to `.userInitiated`. The actor's executor can be provisioned at
+    /// Dedicated serial queue that runs every blocking CNContactStore call
+    /// except the launch proof's reads (see `launchProofQueue`), pinned to
+    /// `.userInitiated`. The actor's executor can be provisioned at
     /// Background QoS by the Swift concurrency runtime, and
     /// `CNContactStore.enumerateContacts` synchronously XPCs to a daemon at
     /// whatever QoS the actor's thread inherits. Without this queue, calling
