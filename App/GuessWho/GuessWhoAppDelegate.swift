@@ -137,6 +137,7 @@ final class GuessWhoAppDelegate: UIResponder, UIApplicationDelegate {
         // here. (Bodies are developer-facing; see GuessWhoLogging notes.)
         GuessWhoLog.bootstrap(processName: "app", appGroupID: AppGroup.id)
         Self.logAppStarted()
+        StartupMilestone.record("app_delegate_init")
 
         // Register defaults so non-@AppStorage readers and the iOS
         // Settings pane both see the canonical default before the user
@@ -192,6 +193,18 @@ final class GuessWhoAppDelegate: UIResponder, UIApplicationDelegate {
             "hasLaunchOptions": launchOptions != nil,
             "hasURL": launchOptions?[.url] != nil
         ])
+        StartupMilestone.record("did_finish_launching")
+
+        #if targetEnvironment(simulator)
+        // Benchmark seeding (simulator only, see `StartupBenchmark`): write the
+        // synthetic contacts and exit, without starting the normal launch work.
+        if let request = StartupBenchmark.seedRequest {
+            Task { @MainActor [contactsRepository] in
+                await StartupBenchmark.seedAndExit(request, repository: contactsRepository)
+            }
+            return true
+        }
+        #endif
 
         // Restore the persisted global contact-list sort order BEFORE the
         // first list renders, so a relaunch shows the order the user last
@@ -236,7 +249,9 @@ final class GuessWhoAppDelegate: UIResponder, UIApplicationDelegate {
             let signpostID = StartupLoadSignpost.begin("startup_contacts_cache")
             Self.startupLoadLog.info("startup cache load started", ["cache": "contacts"])
             await service.requestContactsAccessIfNeeded()
+            StartupMilestone.record("contacts_reload_started")
             let outcome = await contactsRepository.reload()
+            StartupMilestone.record("contacts_reload_finished", ["items": "\(contactsRepository.contacts.count)"])
             let status: String
             let itemCount: Int
             switch outcome {

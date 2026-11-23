@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Summarize startup benchmark logs saved by run_startup_bench.sh.
+
+    python3 -I parse_startup_logs.py <run-log> [<run-log> ...]
+
+Prints one Markdown table: each metric's median and [min-max] across the
+given runs. Metrics come from the app's own log lines:
+
+* `startup milestone` (app.startup-load): ms since the process started.
+* `full contact enumeration` (sync.contact-fetch): Contacts' own time vs. the
+  CN -> Contact mapping inside the one full fetch.
+* `contacts reload phases` (sync.contact-reload): the reload's phases.
+* `bench list snapshot` (app.startup-bench): every People-list snapshot.
+* `bench visible thumbnails ready` / `bench photo load` (app.startup-bench).
+"""
+import re
+import statistics
+import sys
+
+PAIR = re.compile(r'(\w+)=("(?:[^"\\]|\\.)*"|\S+)')
+
+
+def parse_line(line):
+    if " msg=" not in line:
+        return None
+    fields = {}
+    for key, value in PAIR.findall(line):
+        if value.startswith('"'):
+            value = value[1:-1]
+        fields[key] = value
+    return fields
+
+
+def number(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_run(path):
+    metrics = {}
+    counts = {"full fetches": 0, "reloads": 0, "list snapshots": 0, "list snapshots with rows": 0}
+    snapshot_ms = 0.0
+    first_reload_seen = False
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            fields = parse_line(raw)
+            if not fields:
+                continue
+            msg = fields.get("msg")
+            if msg == "startup milestone":
+                name = fields.get("milestone")
+                metrics.setdefault(f"milestone: {name} (ms since process start)",
+                                   number(fields.get("sinceProcessStartMs")))
+            elif msg == "full contact fetch started":
+                counts["full fetches"] += 1
+            elif msg == "full contact enumeration" and "enum: totalMs" not in metrics:
+                for key in ("contacts", "totalMs", "storeMs", "mapMs"):
+                    metrics[f"enum: {key}"] = number(fields.get(key))
+            elif msg == "contacts reload phases":
+                counts["reloads"] += 1
+                if not first_reload_seen:
+                    first_reload_seen = True
+                    for key in ("fetchMs", "indexMs", "repairTimestampsMs", "sidecarProjectionMs",
+                                "projectionWalkMs", "publishMs", "totalMs"):
+                        if key in fields:
+                            metrics[f"reload: {key}"] = number(fields.get(key))
+            elif msg == "bench list snapshot":
+                counts["list snapshots"] += 1
+                rows = number(fields.get("rows")) or 0
+                build = number(fields.get("buildMs")) or 0
+                apply_ms = number(fields.get("applyMs")) or 0
+                snapshot_ms += build + apply_ms
+                if rows > 0:
+                    counts["list snapshots with rows"] += 1
+                    if "list: first rows buildMs" not in metrics:
+                        metrics["list: first rows buildMs"] = build
+                        metrics["list: first rows applyMs"] = apply_ms
+                        metrics["list: rows"] = rows
+            elif msg == "bench visible thumbnails ready":
+                metrics["photos: visible thumbnails durationMs"] = number(fields.get("durationMs"))
+                metrics["photos: visible thumbnails ready (ms since process start)"] = number(
+                    fields.get("sinceProcessStartMs"))
+                metrics["photos: visible rows"] = number(fields.get("visibleRows"))
+                metrics["photos: visible rows with photo"] = number(fields.get("withPhoto"))
+            elif msg == "bench fetch experiment":
+                variant = fields.get("variant")
+                metrics[f"fetch experiment: {variant} medianMs"] = number(fields.get("medianMs"))
+                metrics[f"fetch experiment: {variant} contacts"] = number(fields.get("contacts"))
+            elif msg == "bench photo load":
+                kind = fields.get("kind")
+                for key in ("medianFetchMs", "maxFetchMs", "medianDecodeMs", "maxDecodeMs",
+                            "medianBytes", "maxBytes"):
+                    metrics[f"photos: {kind} {key}"] = number(fields.get(key))
+    for key, value in counts.items():
+        metrics[f"count: {key}"] = value
+    metrics["list: all snapshots build+apply ms"] = snapshot_ms
+    return metrics
+
+
+def main(paths):
+    runs = [parse_run(path) for path in paths]
+    keys = []
+    for run in runs:
+        for key in run:
+            if key not in keys:
+                keys.append(key)
+    print(f"| metric | median | min-max | runs |")
+    print("|---|---|---|---|")
+    for key in sorted(keys):
+        values = [run[key] for run in runs if run.get(key) is not None]
+        if not values:
+            continue
+        print(f"| {key} | {statistics.median(values):.1f} | {min(values):.1f}-{max(values):.1f} | {len(values)} |")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

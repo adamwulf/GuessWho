@@ -354,9 +354,30 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     ) throws -> [Contact] {
         let request = CNContactFetchRequest(keysToFetch: keys)
         var results: [Contact] = []
+        // Split the wall time between Contacts' own enumeration (XPC + decode)
+        // and our CN → `Contact` mapping, which runs inside the callback.
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        var mapNanos: UInt64 = 0
+        #if canImport(os)
+        let signpostState = SyncSignpost.signposter.beginInterval("contacts_enumerate")
+        defer { SyncSignpost.signposter.endInterval("contacts_enumerate", signpostState) }
+        #endif
         try store.enumerateContacts(with: request) { cnContact, _ in
+            let mapStartedAt = DispatchTime.now().uptimeNanoseconds
             results.append(Self.toContact(cnContact))
+            mapNanos &+= DispatchTime.now().uptimeNanoseconds &- mapStartedAt
         }
+        let totalMs = ReloadPhaseClock.milliseconds(from: startedAt, to: DispatchTime.now().uptimeNanoseconds)
+        let mapMs = Double(mapNanos) / 1_000_000
+        fetchLog.info(
+            "full contact enumeration",
+            metadata: [
+                "contacts": .stringConvertible(results.count),
+                "totalMs": .string(String(format: "%.1f", totalMs)),
+                "mapMs": .string(String(format: "%.1f", mapMs)),
+                "storeMs": .string(String(format: "%.1f", totalMs - mapMs)),
+            ]
+        )
         return results
     }
 

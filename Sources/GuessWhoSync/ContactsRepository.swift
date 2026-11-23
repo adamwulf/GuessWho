@@ -589,21 +589,31 @@ public final class ContactsRepository: NSObject {
         isLoading = true
         var fetchedContacts = false
         var fetchFailure: String?
+        var clock = ReloadPhaseClock()
+        #if canImport(os)
+        let signpostState = SyncSignpost.signposter.beginInterval("contacts_reload")
+        defer { SyncSignpost.signposter.endInterval("contacts_reload", signpostState) }
+        #endif
         do {
             let fetched = try await contactsStore.fetchAll()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
+            clock.lap("fetchMs")
             setContacts(fetched)
+            clock.lap("indexMs")
             lastError = nil
             fetchedContacts = true
         } catch {
             guard contactGeneration == contactReloadGeneration else { return .superseded }
+            clock.lap("fetchMs")
             setContacts([])
             recordFailure("Contacts fetch failed", error)
             fetchFailure = "Contacts fetch failed: \(error.localizedDescription)"
         }
         if fetchedContacts {
             await repairPendingCreationTimestamps()
+            clock.lap("repairTimestampsMs")
         }
+        lastProjectionWalkMilliseconds = nil
         // The engine fuses the three wholesale derived values into one corpus
         // walk: one `allKeys()` enumeration, one read per contact envelope, and
         // one read per link envelope. A sidecar delta scheduled during the
@@ -624,6 +634,7 @@ public final class ContactsRepository: NSObject {
             // the winning steady-state reload still enumerates exactly once.
             await refreshAllGroupIdentities()
         }
+        clock.lap("sidecarProjectionMs")
         // A newer direct reload owns the Contacts result and its notification.
         // A sidecar-only refresh does not: even when it superseded the projection
         // reads above, the Contacts array was still freshly published and must
@@ -646,10 +657,41 @@ public final class ContactsRepository: NSObject {
         initialLoadWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
         postDidReload()
+        // The post delivers synchronously, so this phase is the time the
+        // observers (the lists' snapshots, the photo cache) spent on it.
+        clock.lap("publishMs")
         if inFlightSidecarChangeSet?.generation == generation {
             inFlightSidecarChangeSet = nil
         }
+        logReloadPhases(clock, outcome: outcome)
         return outcome
+    }
+
+    private static let reloadLog = Logger(label: "sync.contact-reload")
+
+    /// Milliseconds the most recent full corpus walk took inside
+    /// `refreshFullSidecarProjectionCaches`, so the reload breadcrumb can split
+    /// the walk from the group-identity pass that follows it. Nil when the walk
+    /// didn't run.
+    @ObservationIgnored private var lastProjectionWalkMilliseconds: Double?
+
+    /// One `contacts reload phases` line per winning reload: how long each
+    /// phase took, so a launch log shows where the time went without a trace.
+    private func logReloadPhases(_ clock: ReloadPhaseClock, outcome: ContactsRepositoryReloadOutcome) {
+        var metadata: Logger.Metadata = [
+            "contacts": .stringConvertible(contacts.count),
+            "totalMs": .string(String(format: "%.1f", clock.totalMilliseconds)),
+        ]
+        for phase in clock.phases {
+            metadata[phase.key] = .string(String(format: "%.1f", phase.milliseconds))
+        }
+        if let walk = lastProjectionWalkMilliseconds {
+            metadata["projectionWalkMs"] = .string(String(format: "%.1f", walk))
+        }
+        if case .failed = outcome {
+            metadata["outcome"] = "failed"
+        }
+        Self.reloadLog.info("contacts reload phases", metadata: metadata)
     }
 
     /// Suspend a cold-cache consumer until the first winning direct reload has
@@ -724,7 +766,10 @@ public final class ContactsRepository: NSObject {
             linkCountsByID = [:]
             return nil
         }
+        let walkStartedAt = DispatchTime.now().uptimeNanoseconds
         let projection = try? await sync.contactReloadProjection()
+        lastProjectionWalkMilliseconds = ReloadPhaseClock.milliseconds(
+            from: walkStartedAt, to: DispatchTime.now().uptimeNanoseconds)
         guard generation == refreshGeneration else {
             // Before B2-5, group identities refreshed before the projection
             // scans and therefore still ran when a notification arrived during

@@ -1,4 +1,5 @@
 import UIKit
+import GuessWhoLogging
 import GuessWhoSync
 
 /// UIKit People list. Used by both the Catalyst 3-column shell (as the
@@ -77,6 +78,13 @@ final class ContactsListViewController: UIViewController {
     /// The sidebar's outstanding "select this row" request, if any. See
     /// `PendingRowSelection`.
     private let pendingSelection = PendingRowSelection<ContactID>()
+
+    /// Whether this list has already recorded its first-rows launch milestone.
+    private var hasRecordedFirstPopulatedFrame = false
+
+    #if targetEnvironment(simulator)
+    private static let benchLog = GuessWhoLog.logger("app.startup-bench")
+    #endif
 
     init(
         repository: ContactsRepository,
@@ -447,6 +455,8 @@ final class ContactsListViewController: UIViewController {
     }
 
     private func applySnapshot(animated: Bool) {
+        let signpostID = StartupLoadSignpost.begin("contacts_list_snapshot")
+        let buildStartedAt = DispatchTime.now().uptimeNanoseconds
         let sections = repository.peopleSectionIDs
         sectionLetters = sections.map { $0.0 }
         // Time orders section into relative-time buckets ("Today", "This Week",
@@ -498,11 +508,55 @@ final class ContactsListViewController: UIViewController {
         }
         renderedContacts = rendered
 
+        let buildMs = LoadTiming.milliseconds(since: buildStartedAt)
+        let applyStartedAt = DispatchTime.now().uptimeNanoseconds
         dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
             self?.applyPendingSelection()
         }
+        let applyMs = LoadTiming.milliseconds(since: applyStartedAt)
+        StartupLoadSignpost.end("contacts_list_snapshot", signpostID, "\(snapshot.numberOfItems)")
+        recordStartupSnapshot(rows: snapshot.numberOfItems, buildMs: buildMs, applyMs: applyMs, animated: animated)
 
         updateEmptyState()
+    }
+
+    /// Launch milestones for the first snapshot that shows rows: when it was
+    /// applied, and the next main-queue turn after it (the frame that commits
+    /// it), which is the first frame with contacts on screen.
+    private func recordStartupSnapshot(rows: Int, buildMs: Double, applyMs: Double, animated: Bool) {
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.isStartupBenchRun {
+            Self.benchLog.info("bench list snapshot", [
+                "rows": rows,
+                "buildMs": String(format: "%.1f", buildMs),
+                "applyMs": String(format: "%.1f", applyMs),
+                "animated": animated,
+                "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
+            ])
+        }
+        #endif
+        guard rows > 0, !hasRecordedFirstPopulatedFrame, viewIfLoaded?.window != nil else { return }
+        hasRecordedFirstPopulatedFrame = true
+        StartupMilestone.record("contacts_list_first_snapshot", [
+            "rows": "\(rows)",
+            "buildMs": String(format: "%.1f", buildMs),
+            "applyMs": String(format: "%.1f", applyMs),
+        ])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let visibleIDs = (self.tableView.indexPathsForVisibleRows ?? [])
+                .compactMap { self.dataSource.itemIdentifier(for: $0) }
+            StartupMilestone.record("contacts_list_first_populated_frame", ["visibleRows": "\(visibleIDs.count)"])
+            #if targetEnvironment(simulator)
+            if StartupBenchmark.isStartupBenchRun {
+                StartupBenchmark.measurePhotos(
+                    visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
+            }
+            if StartupBenchmark.isFetchExperimentRun {
+                StartupBenchmark.runFetchExperiments()
+            }
+            #endif
+        }
     }
 
     private func updateEmptyState() {
