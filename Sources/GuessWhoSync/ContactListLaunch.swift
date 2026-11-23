@@ -61,7 +61,11 @@ struct ProvisionalContactList {
 final class ContactListCacheState {
     /// The launch pipeline started by `prefetchForLaunch()`, until the first
     /// reload takes it.
-    var launchProvisional: Task<[Contact]?, Never>?
+    var launchProvisional: Task<ContactListLaunch.Proof, Never>?
+    /// Whether seed thumbnails may be written: set by the launch proof and by
+    /// every snapshot save from the access they found, so nothing is written
+    /// before full access was seen, and nothing after it was lost.
+    var seedWritesAllowed = false
     /// The sidecar walk `prefetchForLaunch()` started, until the first reload
     /// adopts it (`ContactsRepository.EarlyProjectionWalk`).
     var launchWalk: ContactsRepository.EarlyProjectionWalk?
@@ -81,23 +85,40 @@ enum ContactListLaunch {
 
     private static let log = Logger(label: "sync.contact-list-cache")
 
-    /// The rows to paint, or nil to take the uncached path. Runs off the main
-    /// actor. In order: Contacts access must be full; the snapshot must load
-    /// and pass its checks; the iCloud and Contacts-account fingerprints must
-    /// match; the change history since its token must be readable and must
-    /// not have been reset; and any records it updated are re-read in one
+    /// What a launch's proof found.
+    struct Proof: Sendable {
+        /// The rows to paint, or nil to take the uncached path.
+        var rows: [Contact]?
+        /// Contacts access was full; seed thumbnails may be written.
+        var accessIsFull: Bool
+    }
+
+    /// The rows to paint, or none to take the uncached path. Runs off the
+    /// main actor. In order: Contacts access must be full; the snapshot must
+    /// load and pass its checks; the iCloud and Contacts-account fingerprints
+    /// must match; the change history since its token must be readable and
+    /// must not have been reset; and any records it updated are re-read in one
     /// batch. Then the delta is replayed onto the rows. Every failure that
     /// says the cache is wrong (not merely unreadable right now) wipes it.
-    static func prepare(store: ContactStoreProtocol, cache: ContactListCache) async -> [Contact]? {
+    ///
+    /// Seed thumbnails survive only a replayed delta: it alone names the
+    /// contacts whose photos changed since they were saved. Every other
+    /// outcome deletes them, and the lists earn them back as rows load.
+    static func prepare(store: ContactStoreProtocol, cache: ContactListCache) async -> Proof {
         var clock = ReloadPhaseClock()
         var metadata: Logger.Metadata = [:]
-        func finish(_ outcome: String, wipe: Bool = false) -> [Contact]? {
-            if wipe { cache.wipe(reason: outcome) }
+        var accessIsFull = false
+        func finish(_ outcome: String, wipe: Bool = false, keepsSeeds: Bool = false) -> Proof {
+            if wipe {
+                cache.wipe(reason: outcome)
+            } else if !keepsSeeds {
+                cache.wipeThumbnails(reason: outcome)
+            }
             metadata["outcome"] = .string(outcome)
             metadata["totalMs"] = .string(String(format: "%.1f", clock.totalMilliseconds))
             for phase in clock.phases { metadata[phase.key] = .string(String(format: "%.1f", phase.milliseconds)) }
             log.info("contact list cache launch", metadata: metadata)
-            return nil
+            return Proof(rows: nil, accessIsFull: accessIsFull)
         }
         #if canImport(os)
         let signpost = SyncSignpost.signposter.beginInterval("contacts_list_cache_launch")
@@ -105,6 +126,7 @@ enum ContactListLaunch {
         #endif
 
         let access = await store.contactsAccessLevel()
+        accessIsFull = access == .full
         guard access == .full else {
             // Limited access, a denial or a revoked grant: nothing cached may
             // be read, and nothing written under full access may linger.
@@ -194,7 +216,7 @@ enum ContactListLaunch {
         for key in staleKeys { cache.removeThumbnailSeed(forKey: key) }
         clock.lap("replayMs")
         metadata["shownRows"] = .stringConvertible(contacts.count)
-        _ = finish("used")
-        return contacts
+        _ = finish("used", keepsSeeds: true)
+        return Proof(rows: contacts, accessIsFull: true)
     }
 }

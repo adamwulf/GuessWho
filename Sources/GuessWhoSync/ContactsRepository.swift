@@ -886,7 +886,7 @@ public final class ContactsRepository: NSObject {
     public func prefetchForLaunch() -> Task<Void, Never> {
         let store = contactsStore
         let log = Self.reloadLog
-        var provisional: Task<[Contact]?, Never>?
+        var provisional: Task<ContactListLaunch.Proof, Never>?
         if let listCache, !hasCompletedInitialLoad, listCacheState.launchProvisional == nil {
             let launch = Task.detached(priority: .userInitiated) {
                 await ContactListLaunch.prepare(store: store, cache: listCache)
@@ -940,12 +940,14 @@ public final class ContactsRepository: NSObject {
     /// when the paint depends on it (see below). Skipped when a newer reload
     /// took over or the full fetch already landed.
     private func publishLaunchProvisional(
-        _ launch: Task<[Contact]?, Never>,
+        _ launch: Task<ContactListLaunch.Proof, Never>,
         earlyWalk: EarlyProjectionWalk?,
         generation: Int,
         contactGeneration: Int
     ) async {
-        guard let rows = await launch.value else { return }
+        let proof = await launch.value
+        listCacheState.seedWritesAllowed = proof.accessIsFull
+        guard let rows = proof.rows else { return }
         // Only a time order (timestamps) or a Linked filter (links) changes
         // which rows show or where; otherwise the walk adds only the People and
         // Organizations rows' "N links" captions, which then arrive with the
@@ -979,12 +981,16 @@ public final class ContactsRepository: NSObject {
         let contacts = contacts
         let store = contactsStore
         let previous = listCacheState.saveTail
-        listCacheState.saveTail = Task.detached(priority: .utility) {
+        listCacheState.saveTail = Task.detached(priority: .utility) { [weak self] in
             await previous?.value
             let log = ContactListCache.log
             let startedAt = DispatchTime.now().uptimeNanoseconds
-            guard await store.contactsAccessLevel() == .full else {
-                listCache.wipe(reason: "access-not-full-at-save")
+            let accessIsFull = await store.contactsAccessLevel() == .full
+            await self?.allowSeedWrites(accessIsFull)
+            guard accessIsFull else {
+                // On the seed queue, behind any seed write queued before
+                // writes were stopped just above.
+                ContactsRepository.listCacheQueue.sync { listCache.wipe(reason: "access-not-full-at-save") }
                 return
             }
             let sources: [ContactSource]
@@ -1013,8 +1019,15 @@ public final class ContactsRepository: NSObject {
                 // previous snapshot and its token stay valid.
                 log.notice("contact list snapshot not saved", metadata: ContactListCache.codes(error))
             }
+            // Seeds of contacts that are gone (or whose identity moved) go
+            // with them, then the size bound applies.
+            listCache.pruneThumbnails(keepingKeys: Set(contacts.map { ContactID(contact: $0).effectiveID }))
             listCache.trimThumbnails()
         }
+    }
+
+    private func allowSeedWrites(_ allowed: Bool) {
+        listCacheState.seedWritesAllowed = allowed
     }
 
     /// After a failed fetch: if access is no longer full, nothing cached may
@@ -1023,10 +1036,13 @@ public final class ContactsRepository: NSObject {
         guard let listCache else { return }
         let store = contactsStore
         let previous = listCacheState.saveTail
-        listCacheState.saveTail = Task.detached(priority: .utility) {
+        listCacheState.saveTail = Task.detached(priority: .utility) { [weak self] in
             await previous?.value
             if await store.contactsAccessLevel() != .full {
-                listCache.wipe(reason: "access-not-full-after-failed-fetch")
+                await self?.allowSeedWrites(false)
+                ContactsRepository.listCacheQueue.sync {
+                    listCache.wipe(reason: "access-not-full-after-failed-fetch")
+                }
             }
         }
     }
@@ -1044,8 +1060,10 @@ public final class ContactsRepository: NSObject {
 
     /// Remember `imageData` as this row's seed thumbnail for the next launch.
     /// Written in the background; identical bytes only refresh the entry.
+    /// Only once this launch has seen full Contacts access (and not since
+    /// lost it): limited access never writes the cache.
     public func storeListThumbnailSeed(_ imageData: Data, for id: ContactID) {
-        guard let listCache else { return }
+        guard let listCache, listCacheState.seedWritesAllowed else { return }
         let key = id.effectiveID
         Self.listCacheQueue.async {
             do {
@@ -1063,6 +1081,13 @@ public final class ContactsRepository: NSObject {
         Self.listCacheQueue.async { listCache.removeThumbnailSeed(forKey: key) }
     }
 
+    /// Drop every seed thumbnail: the running session's change history was
+    /// reset, so nothing names the contacts whose photos changed.
+    private func wipeListThumbnails(reason: String) {
+        guard let listCache else { return }
+        Self.listCacheQueue.async { listCache.wipeThumbnails(reason: reason) }
+    }
+
     /// Drop the seed thumbnails of contacts a change delta names, under their
     /// identity before and after it.
     private func removeListThumbnailSeeds(_ ids: Set<ContactID>) {
@@ -1075,7 +1100,7 @@ public final class ContactsRepository: NSObject {
 
     /// Serial background queue for seed writes and removals, so a removal
     /// queued after a write lands after it.
-    private static let listCacheQueue = DispatchQueue(label: "guesswho.contact-list-cache", qos: .utility)
+    nonisolated private static let listCacheQueue = DispatchQueue(label: "guesswho.contact-list-cache", qos: .utility)
 
     /// Test seam: wait for every queued snapshot write and seed write or
     /// removal to land.
@@ -6101,6 +6126,8 @@ public final class ContactsRepository: NSObject {
             // here; a member list has to assume it may have.
             self.groupMembershipRevision &+= 1
             if requiresFullReload {
+                // No delta names what changed, so no seed photo is known good.
+                self.wipeListThumbnails(reason: "history-reset-while-running")
                 await self.reload()
             } else if let changeSet {
                 await self.apply(changeSet)

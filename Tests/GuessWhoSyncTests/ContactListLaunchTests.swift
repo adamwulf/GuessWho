@@ -372,10 +372,63 @@ struct ContactListLaunchTests {
     @Test("Limited access neither reads nor keeps the cache")
     func limitedAccessWipes() async throws {
         let world = await World()
-        _ = await launch(world)
+        let first = await launch(world)
+        let id = try #require(first.final.flatMap(\.1).first)
+        first.repository.storeListThumbnailSeed(Data([1]), for: id)
+        await first.repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == Data([1]))
+
         await world.store.setLimitedAccess(true)
         let second = await launch(world)
         #expect(second.provisional == nil)
+        #expect(world.cache.loadSnapshot() == .missing)
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == nil)
+        // A photo loaded under limited access is not kept either.
+        second.repository.storeListThumbnailSeed(Data([2]), for: id)
+        await second.repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == nil)
+    }
+
+    @Test("Access lost between the launch proof and the save wipes the cache and stops seed writes")
+    func accessLostBeforeSaveWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "k")
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: NotificationCenter(),
+                                            listCache: world.cache)
+        await repository.prefetchForLaunch().value
+        await world.store.setLimitedAccess(true)
+        await repository.reload()
+        await repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.loadSnapshot() == .missing)
+        #expect(world.cache.thumbnailSeed(forKey: "k") == nil)
+        let id = try #require(repository.peopleSectionIDs.flatMap(\.1).first)
+        repository.storeListThumbnailSeed(Data([2]), for: id)
+        await repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: id.effectiveID) == nil)
+    }
+
+    @Test("A failed fetch with access gone wipes the cache; with access kept it doesn't")
+    func failedFetchWipesOnlyWithoutAccess() async throws {
+        let world = await World()
+        _ = await launch(world)
+        await world.store.setFetchAllError(CocoaError(.fileReadUnknown))
+
+        // Access still full: a transient failure keeps the cache.
+        let kept = ContactsRepository(contacts: world.store, notificationCenter: NotificationCenter(),
+                                      listCache: world.cache)
+        await kept.prefetchForLaunch().value
+        #expect(await kept.reload() != .published(itemCount: 4))
+        await kept.waitForListCacheWritesForTesting()
+        #expect(savedSnapshot(world) != nil)
+
+        // Access gone by the time the fetch fails: nothing stays.
+        let gone = ContactsRepository(contacts: world.store, notificationCenter: NotificationCenter(),
+                                      listCache: world.cache)
+        await gone.prefetchForLaunch().value
+        await world.store.setAuthorizationStatus(.denied)
+        _ = await gone.reload()
+        await gone.waitForListCacheWritesForTesting()
         #expect(world.cache.loadSnapshot() == .missing)
     }
 
@@ -423,27 +476,63 @@ struct ContactListLaunchTests {
         #expect(savedSnapshot(world)?.rows.count == 4)
     }
 
-    @Test("An unreadable history keeps the cache but paints nothing")
+    @Test("An unreadable history paints nothing and drops the seeds it can't vouch for")
     func historyReadFailureFallsBack() async throws {
         let world = await World()
         _ = await launch(world)
-        try world.cache.storeThumbnailSeed(Data([1]), forKey: "k")
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         await world.store.setListSnapshotChangesError(CocoaError(.fileReadUnknown))
         let second = await launch(world)
         #expect(second.provisional == nil)
-        #expect(world.cache.thumbnailSeed(forKey: "k") == Data([1]))
+        // The delta wasn't replayed, so nothing says which photos changed.
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+        // This launch's fetch replaced the snapshot.
+        #expect(savedSnapshot(world)?.historyToken == (try await world.store.fetchAllWithHistoryToken()).historyToken)
     }
 
-    @Test("More updates than one batched read skips the paint")
+    @Test("More updates than one batched read skips the paint and drops the seeds")
     func tooManyChangesFallsBack() async throws {
         let world = await World()
         _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         for index in 0...ContactListLaunch.maximumReplayedUpdates {
             try await world.store.save(Self.person("N\(index)", "New", "Person\(index)"), author: "com.apple.Contacts")
         }
         let second = await launch(world)
         #expect(second.provisional == nil)
         #expect(second.final.flatMap(\.1).count == 3 + ContactListLaunch.maximumReplayedUpdates + 1)
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+    }
+
+    @Test("A history reset while running drops every seed")
+    func historyResetWhileRunningDropsSeeds() async throws {
+        let world = await World()
+        let first = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        final class Box: @unchecked Sendable { var token: NSObjectProtocol? }
+        let box = Box()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            box.token = first.center.addObserver(forName: .contactsRepositoryDidReload, object: first.repository,
+                                                 queue: nil) { _ in
+                if let token = box.token { first.center.removeObserver(token) }
+                continuation.resume()
+            }
+            first.center.post(name: .guessWhoContactsDidChange, object: nil,
+                              userInfo: [GuessWhoContactsDidChangeKey.requiresFullReload: true])
+        }
+        await first.repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+    }
+
+    @Test("Saving a snapshot drops the seeds of contacts that are gone")
+    func saveDropsSeedsOfDeletedContacts() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        try world.cache.storeThumbnailSeed(Data([2]), forKey: "no-such-contact")
+        _ = await launch(world)
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == Data([1]))
+        #expect(world.cache.thumbnailSeed(forKey: "no-such-contact") == nil)
     }
 
     @Test("Without a cache the launch is unchanged")

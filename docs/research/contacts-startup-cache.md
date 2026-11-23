@@ -168,10 +168,14 @@ exact duplicates from Contacts' enumeration order to identifier order.)
 | Contacts accounts changed (an account signed in or out) | uncached; wipe snapshot + seeds |
 | iCloud account changed (signed out, other Apple ID) | uncached; wipe snapshot + seeds |
 | history says DropEverything (expired token, truncated history, database reset) | uncached; wipe snapshot + seeds |
-| snapshot unreadable (locked device), history or batched re-read fails | uncached; keep (retry next launch) |
-| more than 250 updated records | uncached; snapshot replaced after this launch's fetch |
+| snapshot unreadable (locked device); accounts, history or batched re-read fails; more than 250 updated records | uncached; seeds wiped; the snapshot is replaced after this launch's fetch |
 | full fetch fails and access is no longer full | wipe snapshot + seeds |
-| access not full when saving | no save; wipe |
+| access not full when saving | no save; wipe; no more seed writes |
+| change history reset while running (the watcher's full reload) | wipe seeds |
+
+Seeds survive a launch only when its delta was replayed: that alone names the
+contacts whose photos changed since they were saved, so every other outcome
+(including `missing` and a rejected file) deletes them.
 
 Limited access never reads or writes the cache: its selection changes don't
 reliably reach the change history, and a limited grant shouldn't leave a list of
@@ -195,9 +199,12 @@ resolves photos through `contacts`). So the cache also keeps "seed" thumbnails:
   list, so the budget is per contact, not per list: the benchmark book has 1,937
   contacts with photos at ~5 KB per seed (~10 MB), which fits. Not raised.
 - Written by the Favorites, People and Organizations lists and the Mac sidebar
-  on each live thumbnail (rewritten only when the bytes differ, otherwise its
-  date is refreshed); removed when a live load finds no photo; removed for every
-  contact a launch or watcher delta names.
+  from each live thumbnail they show (rewritten only when the bytes differ,
+  otherwise its date is refreshed), and only once this launch has seen full
+  Contacts access; removed when a live load finds no photo; removed for every
+  contact a launch or watcher delta names; all removed by a launch that didn't
+  replay its delta and by a history reset while running (§4); pruned to the
+  current contacts after every snapshot save.
 - Shown only as a stand-in: while the cached rows show, a row being
   configured reads its seed synchronously (a ~5 KB file and a 128 px decode,
   nothing writes the cache then), so the photo paints in the same frame as the

@@ -186,6 +186,37 @@ public final class ContactListCache: @unchecked Sendable {
         removeItem(thumbnailURL(forKey: key))
     }
 
+    /// Delete every seed thumbnail, keeping the snapshot. For a launch whose
+    /// seeds can no longer be proved current: only a replayed change-history
+    /// delta says which contacts' photos changed since they were saved.
+    func wipeThumbnails(reason: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: thumbnailsDirectory.path) else { return }
+        removeItem(thumbnailsDirectory)
+        thumbnailWritesSinceTrim = 0
+        Self.log.notice("seed thumbnails wiped", metadata: ["reason": .string(reason)])
+    }
+
+    /// Delete the seeds of every key not in `keys` (contacts that are gone,
+    /// or whose identity moved). The listing runs outside the lock, as in
+    /// `trimThumbnails`.
+    func pruneThumbnails(keepingKeys keys: Set<String>) {
+        let kept = Set(keys.map { thumbnailURL(forKey: $0).lastPathComponent })
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: thumbnailsDirectory, includingPropertiesForKeys: nil) else { return }
+        var removed = 0
+        for file in files where !kept.contains(file.lastPathComponent) {
+            lock.lock()
+            removeItem(file)
+            lock.unlock()
+            removed += 1
+        }
+        if removed > 0 {
+            Self.log.info("seed thumbnails pruned", metadata: ["removed": .stringConvertible(removed)])
+        }
+    }
+
     /// Keep at most `maxCount` seeds and `maxBytes` of them, newest first.
     /// The directory listing runs outside the lock — it is the slow part, and
     /// a seed read must not wait for it — and only the deletions take it. A

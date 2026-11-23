@@ -35,7 +35,13 @@ and replaces the cached rows. Design, privacy review and measurements:
 - **Change the format → bump `ContactListSnapshot.currentSchemaVersion`.** An
   old file is wiped, never migrated; the launch's own fetch rebuilds it.
 - **Full access only.** Limited, denied, restricted or undetermined access
-  never reads or writes the cache, and wipes it.
+  never reads or writes the cache, and wipes it. Seed writes wait until this
+  launch has seen full access (`seedWritesAllowed`) and stop when a save finds
+  it gone.
+- **Seeds need a replayed delta.** A launch keeps its seed photos only when it
+  replayed the change history (outcome `used`); every other outcome, and a
+  history reset while running, deletes them. Each snapshot save prunes seeds to
+  the current contacts.
 - **Logging.** Counts, durations, outcomes and wipe reasons only; file errors
   through `ContactListCache.codes` (domain and code). Never a name, identifier,
   or field value.
@@ -51,7 +57,8 @@ and replaces the cached rows. Design, privacy review and measurements:
 Each launch logs one `contact list cache launch` line (`sync.contact-list-cache`)
 with `outcome` (`used`, `missing`, `access-<level>`, `rejected-<reason>`,
 `history-reset`, `icloud-account-changed`, `contacts-accounts-changed`,
-`history-read-failed`, `refetch-failed`, `too-many-changes`, `unreadable`) and
+`accounts-read-failed`, `history-read-failed`, `refetch-failed`,
+`too-many-changes`, `unreadable`) and
 its phase times (`readMs`, `accountsMs`, `historyMs`, `refetchMs`,
 `replayMs`), then `contact list snapshot saved` after the fetch. The list
 milestones (`<list>_first_populated_frame`) carry `cached=true` when the

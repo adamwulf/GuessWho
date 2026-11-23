@@ -92,9 +92,18 @@ public actor InMemoryContactStore: ContactStoreProtocol {
     }
 
     public func fetchAll() throws -> [Contact] {
+        if let fetchAllError { throw fetchAllError }
         // §7.4 — bulk path must NOT peek at the sideband. Return whatever the
         // persisted flag says, full stop.
         return Array(contactsByID.values)
+    }
+
+    /// Test hook — when non-nil, `fetchAll()` (and so the full-fetch paths
+    /// built on it) throws this.
+    private var fetchAllError: Error?
+
+    public func setFetchAllError(_ error: Error?) {
+        fetchAllError = error
     }
 
     /// `fetchAll()` and the op-log head it reflects, read together on this
