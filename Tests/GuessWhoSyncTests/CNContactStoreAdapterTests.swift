@@ -436,6 +436,34 @@ struct CNContactStoreAdapterTests {
         #expect(spy.fetchCount == 4)
     }
 
+    /// The snapshot's token invariant rests on this order: the history token
+    /// is read before the enumeration, in the same work-queue item, so every
+    /// change before the token is in the contacts.
+    @Test
+    func theHistoryTokenIsReadBeforeTheEnumeration() async throws {
+        final class Order: @unchecked Sendable {
+            private let lock = NSLock()
+            private var steps: [String] = []
+            func record(_ step: String) { lock.lock(); steps.append(step); lock.unlock() }
+            var recorded: [String] { lock.lock(); defer { lock.unlock() }; return steps }
+        }
+        let order = Order()
+        let adapter = CNContactStoreAdapter(
+            fetchAllWork: { _, _ in
+                order.record("enumerate")
+                return [Contact(localID: "c", givenName: "Ann")]
+            },
+            historyTokenRead: { _ in
+                order.record("token")
+                return Data([7])
+            }
+        )
+        let result = try await adapter.fetchAllWithHistoryToken()
+        #expect(order.recorded == ["token", "enumerate"])
+        #expect(result.historyToken == Data([7]))
+        #expect(result.contacts.map(\.localID) == ["c"])
+    }
+
     /// A store change after the prefetch began makes its result stale for the
     /// launch reload, exactly as it would for a caller joining a live flight.
     @Test

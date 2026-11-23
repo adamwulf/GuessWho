@@ -51,9 +51,10 @@ and replaces the cached rows. Design, privacy review and measurements:
 - A new list that should paint from the cache: observe
   `.contactsRepositoryProvisionalListDidChange`, render through the
   provisional-aware projections above, show `seedThumbnail(for:)` until
-  `image(for:kind:savesLaunchSeed: true)` answers (and fall back to the
-  initials when it answers nil), and defer any page that reads the full cache
-  until `waitUntilInitialLoadCompletes()`.
+  `image(for:kind:savesLaunchSeed: true)` answers (when it answers nil, show
+  `seedThumbnail(for:)` again, which a "no photo" answer has already cleared,
+  then the initials), and defer any page that reads the full cache until
+  `waitUntilInitialLoadCompletes()`.
 
 ## Checking a launch
 
