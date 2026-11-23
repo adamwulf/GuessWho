@@ -65,7 +65,8 @@ def last_process_lines(path):
 
 def parse_run(path):
     metrics = {}
-    counts = {"full fetches": 0, "reloads": 0, "list snapshots": 0, "list snapshots with rows": 0}
+    counts = {"full fetches": 0, "full fetches reused": 0, "reloads": 0, "list snapshots": 0,
+              "list snapshots with rows": 0}
     snapshot_ms = 0.0
     first_reload_seen = False
     for fields in filter(None, map(parse_line, last_process_lines(path))):
@@ -76,6 +77,8 @@ def parse_run(path):
                                number(fields.get("sinceProcessStartMs")))
         elif msg == "full contact fetch started":
             counts["full fetches"] += 1
+        elif msg == "full contact fetch reused":
+            counts["full fetches reused"] += 1
         elif msg == "contact list cache launch" and "count: cache launch used" not in metrics:
             # Builds with the startup cache: the launch's outcome and phases.
             metrics["count: cache launch used"] = 1 if fields.get("outcome") == "used" else 0
@@ -90,7 +93,7 @@ def parse_run(path):
             if not first_reload_seen:
                 first_reload_seen = True
                 for key in ("fetchMs", "indexMs", "repairTimestampsMs", "sidecarProjectionMs",
-                            "projectionWalkMs", "publishMs", "totalMs"):
+                            "projectionWalkMs", "provisionalMs", "publishMs", "totalMs"):
                     if key in fields:
                         metrics[f"reload: {key}"] = number(fields.get(key))
         elif msg == "bench list snapshot":
