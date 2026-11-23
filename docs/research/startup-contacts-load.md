@@ -269,7 +269,10 @@ The milestones and breadcrumbs are in every build, so a real launch's log
 the Events list) answers the same questions without any benchmark flag:
 
 - `startup milestone` lines: `contacts_list_first_populated_frame` minus
-  `app_delegate_init` is the app-attributable time to the first rows.
+  `app_delegate_init` is the app-attributable time to the first rows, when the
+  app opens on People. The list milestones fire the first time the People list
+  shows rows, so after opening on another tab they mark when People was first
+  visited instead; `contacts_reload_finished` is the tab-independent one.
 - `full contact fetch started` then `joined callers=2`: the prefetch worked.
   Two `started` lines in one launch would mean the reload missed it.
 - `contacts reload phases`: `sidecarProjectionMs` should be ~0 (walk
