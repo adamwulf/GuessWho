@@ -499,6 +499,9 @@ struct ContactListLaunchTests {
         let repository = ContactsRepository(contacts: world.store, notificationCenter: NotificationCenter(),
                                             listCache: world.cache)
         await repository.prefetchForLaunch().value
+        // The proof finished with full access (the fetch no longer waits for
+        // it); only then is access lost.
+        await repository.waitForListCacheWritesForTesting()
         await world.store.setLimitedAccess(true)
         await repository.reload()
         await repository.waitForListCacheWritesForTesting()
@@ -528,6 +531,7 @@ struct ContactListLaunchTests {
         let gone = ContactsRepository(contacts: world.store, notificationCenter: NotificationCenter(),
                                       listCache: world.cache)
         await gone.prefetchForLaunch().value
+        await gone.waitForListCacheWritesForTesting()
         await world.store.setAuthorizationStatus(.denied)
         _ = await gone.reload()
         await gone.waitForListCacheWritesForTesting()
