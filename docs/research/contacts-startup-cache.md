@@ -130,13 +130,25 @@ Relaunch, Contacts full access, snapshot present
    `ContactsRepository.apply(_:)` makes) and drop the seed photos (§5) of every
    contact it names, under the identity before and after.
 
-Then it starts the full fetch, which the launch `reload()` joins through the
-adapter's single-flight. `reload()` starts its early sidecar walk as before,
-awaits the pipeline and the walk (timestamps and link counts, so a time sort,
-the Linked filter and link badges paint final), publishes the provisional rows,
-then awaits the fetch. The fetch publishes as before and drops the provisional
-rows in the same main-actor turn, then saves a new snapshot off the main thread
-with the token read before that fetch.
+Then it starts the full fetch. `prefetchForLaunch()` also starts the sidecar
+corpus walk (timestamps and link counts) at the same moment instead of when the
+launch reload starts; the reload adopts that walk unless a sidecar change
+stopped it in between, in which case it walks as before.
+
+The launch `reload()` awaits the pipeline, publishes the provisional rows, then
+fetches with `fetchAllForLaunch()`: it joins the prefetch's flight, or — new —
+takes the prefetch's result when that flight already finished alone with no
+store change signalled since it began (the benchmark's cold launches showed
+the scene setup outlasting the whole fetch, and the reload then fetched a
+second time). The fetch publishes as before and drops the provisional rows in
+the same main-actor turn, then saves a new snapshot off the main thread with
+the token read before that fetch.
+
+The paint waits for the walk only when it changes which rows show or where: a
+time sort (timestamps) or a Linked filter (links). Otherwise the walk only adds
+People and Organizations rows' "N links" captions, which then arrive with the
+full fetch; Favorites reads neither. On the benchmark simulator the walk takes
+~90 ms beside the fetch.
 
 Steps 3–4 run before the full fetch on the adapter's serial queue, so they delay
 the authoritative data by the history read plus, only when Contacts changed
@@ -186,9 +198,11 @@ resolves photos through `contacts`). So the cache also keeps "seed" thumbnails:
   on each live thumbnail (rewritten only when the bytes differ, otherwise its
   date is refreshed); removed when a live load finds no photo; removed for every
   contact a launch or watcher delta names.
-- Shown only as a stand-in: while the cached rows show, rows paint their seed;
-  once the fetch lands each row loads its live thumbnail exactly as before and
-  replaces the seed in place. `ContactPhotoLoader` keeps seeds through the one
+- Shown only as a stand-in: while the cached rows show, a row being
+  configured reads its seed synchronously (a ~5 KB file and a 128 px decode,
+  nothing writes the cache then), so the photo paints in the same frame as the
+  row; once the fetch lands each row loads its live thumbnail exactly as before
+  and replaces the seed in place. `ContactPhotoLoader` keeps seeds through the one
   reload that replaces the cached rows so a photo doesn't flash back to
   initials, and drops them on any later data change. The one change no delta
   names is a photo changed on another device through GuessWho's own photo
@@ -198,9 +212,11 @@ resolves photos through `contacts`). So the cache also keeps "seed" thumbnails:
 
 From the cached paint until the full fetch lands:
 
-- Rows, sections, the A–Z index, sort orders, the Linked filter, link badges,
-  favorite stars, phantom organizations, department favorites and seed photos
-  are final.
+- Rows, sections, the A–Z index, sort orders, the Linked filter, favorite
+  stars, phantom organizations, department favorites and seed photos are
+  final. People and Organizations rows' "N links" captions are final under a
+  time sort or the Linked filter; under a name sort they appear when the full
+  fetch lands (a caption added to a row, nothing moves).
 - Search matches the cached fields only (names, organization, job title,
   department); email, phone and URL matches join when the fetch lands. An empty
   result shows the loading spinner, as before.
