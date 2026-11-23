@@ -49,6 +49,12 @@ differences below as the cache's effect; the overall medians mix in load drift.
   is the first frame of fetched rows.
 - **Thumbnails ready:** for B, when the seeds on screen (withPhoto) equal rowsFlaggedWithPhoto, the
   thumbnails are ready at the cached frame. "verified" is when the live photos are confirmed after the fetch.
+- **Time to full data** compares B's first loaded frame (its full-fetch rows) with A's first populated frame
+  (A's rows always come from the full fetch), using the same pairs.
+  - "Cached rows shown" is, per B launch, first loaded frame minus first populated frame: how long the
+    cached rows were on screen before the full data replaced them.
+  - In cold launches it depends on how slow that launch's fetch was. For example, People cold B1's fetch
+    ended about 2.9 s after its cached frame.
 
 Raw logs (not committed): `bench-logs/slowed/` in the cache-bench worktree
 (`/Users/adamwulf/Developer/swift/GuessWho/.itsybitsy/agents/cache-bench/repo/bench-logs/slowed/`).
@@ -67,6 +73,19 @@ Median of the per-pair B-A difference and of the per-pair B/A ratio, in ms after
 | People | cold | 3 | -1,289 | 0.61 | -1,419 | 0.59 | 1 |
 | Organizations | warm (block medians) | 2 | -55 | 0.89 | -88 | 0.83 | 0 |
 | Organizations | cold | 3 | -960 | 0.67 | -1,001 | 0.67 | 0 |
+
+## Time to full data (paired)
+
+B's first loaded frame (its full-fetch rows) minus A's first populated frame (A's rows always come from the full fetch), in ms after app init, with the same pairs as above. "Cached rows shown" is, per B launch, first loaded frame minus first populated frame: how long the cached rows were on screen before the full data.
+
+| tab | mode | pairs | full data: median B-A | full data: median B/A | pairs flagged | B cached rows shown (ms) |
+|---|---|---|---|---|---|---|
+| Favorites | warm (block medians) | 2 | 191 | 1.55 | 1 | 165 [101-265] n=6 |
+| Favorites | cold | 3 | -299 | 0.83 | 2 | 58 [44-147] n=3 |
+| People | warm (block medians) | 2 | 118 | 1.23 | 0 | 122 [103-168] n=6 |
+| People | cold | 3 | -5 | 1.00 | 1 | 1,714 [116-2,937] n=3 |
+| Organizations | warm (block medians) | 2 | 5 | 1.01 | 0 | 65 [55-86] n=6 |
+| Organizations | cold | 3 | -129 | 0.93 | 0 | 40 [38-1,817] n=3 |
 
 ## Favorites
 
@@ -94,6 +113,15 @@ B cache launch line (medians): readMs 5.8, accountsMs 3.0, historyMs 23.6, repla
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | A1 -> B1 | 332 | 256 | -76 | 0.77 | 402 | 258 | -144 | 0.64 | 17.6 | 17.3 | 0.98 |
 | A2 -> B2 | 350 | 452 | 103 | 1.29 | 425 | 456 | 31 | 1.07 | 18.7 | 44.9 | 2.40 FLAG |
+
+### Warm, time to full data (block medians)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A1 -> B1 | 332 | 358 | 26 | 1.08 | 17.6 | 17.3 | 0.98 |
+| A2 -> B2 | 350 | 706 | 356 | 2.02 | 18.7 | 44.9 | 2.40 FLAG |
+
+B cached rows shown before full data: median 165 [101-265] n=6; per launch: 101, 101, 102, 228, 253, 265
 
 ### Warm, load proxy and drift per block
 
@@ -131,6 +159,16 @@ Not measured: favorites-cold-A-1-FAILED-favorites-read-timeout.log (see the note
 | A2 -> B1 | 1,846 | 1,101 | -745 | 0.60 | 1,960 | 1,104 | -856 | 0.56 | 35.0 | 22.7 | 0.65 FLAG |
 | A3 -> B2 | 1,714 | 1,357 | -356 | 0.79 | 1,844 | 1,361 | -483 | 0.74 | 44.1 | 27.2 | 0.62 FLAG |
 | A4 -> B3 | 1,890 | 1,547 | -343 | 0.82 | 2,032 | 1,552 | -481 | 0.76 | 26.6 | 35.4 | 1.33 |
+
+### Cold, time to full data (paired launches)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A2 -> B1 | 1,846 | 1,248 | -598 | 0.68 | 35.0 | 22.7 | 0.65 FLAG |
+| A3 -> B2 | 1,714 | 1,415 | -298 | 0.83 | 44.1 | 27.2 | 0.62 FLAG |
+| A4 -> B3 | 1,890 | 1,591 | -299 | 0.84 | 26.6 | 35.4 | 1.33 |
+
+B cached rows shown before full data: median 58 [44-147] n=3; per launch: 147, 58, 44
 
 ### Cold, load proxy per launch
 
@@ -170,6 +208,15 @@ B cache launch line (medians): readMs 5.3, accountsMs 2.8, historyMs 22.8, repla
 | A1 -> B1 | 513 | 503 | -10 | 0.98 | 596 | 505 | -91 | 0.85 | 31.4 | 32.0 | 1.02 |
 | A2 -> B2 | 528 | 532 | 3 | 1.01 | 622 | 534 | -88 | 0.86 | 31.9 | 31.4 | 0.98 |
 
+### Warm, time to full data (block medians)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A1 -> B1 | 513 | 606 | 93 | 1.18 | 31.4 | 32.0 | 1.02 |
+| A2 -> B2 | 528 | 672 | 143 | 1.27 | 31.9 | 31.4 | 0.98 |
+
+B cached rows shown before full data: median 122 [103-168] n=6; per launch: 114, 130, 103, 168, 135, 111
+
 ### Warm, load proxy and drift per block
 
 | block | first launch | n | app_delegate_init | mapMs | storeMs | frame | thumbs |
@@ -204,6 +251,16 @@ B cache launch line (medians): readMs 12.4, accountsMs 6.9, historyMs 34.3, repl
 | A1 -> B1 | 3,319 | 2,030 | -1,289 | 0.61 | 3,452 | 2,033 | -1,419 | 0.59 | 34.3 | 32.3 | 0.94 |
 | A2 -> B2 | 1,770 | 1,649 | -121 | 0.93 | 1,926 | 1,653 | -274 | 0.86 | 33.8 | 31.5 | 0.93 |
 | A3 -> B3 | 4,857 | 2,234 | -2,624 | 0.46 | 5,007 | 2,237 | -2,770 | 0.45 | 26.7 | 42.2 | 1.58 FLAG |
+
+### Cold, time to full data (paired launches)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A1 -> B1 | 3,319 | 4,967 | 1,648 | 1.50 | 34.3 | 32.3 | 0.94 |
+| A2 -> B2 | 1,770 | 1,765 | -5 | 1.00 | 33.8 | 31.5 | 0.93 |
+| A3 -> B3 | 4,857 | 3,948 | -910 | 0.81 | 26.7 | 42.2 | 1.58 FLAG |
+
+B cached rows shown before full data: median 1,714 [116-2,937] n=3; per launch: 2,937, 116, 1,714
 
 ### Cold, load proxy per launch
 
@@ -243,6 +300,15 @@ B cache launch line (medians): readMs 5.5, accountsMs 3.0, historyMs 22.6, repla
 | A1 -> B1 | 467 | 448 | -19 | 0.96 | 502 | 451 | -52 | 0.90 | 30.2 | 32.4 | 1.07 |
 | A2 -> B2 | 493 | 402 | -91 | 0.81 | 528 | 404 | -124 | 0.76 | 33.5 | 26.3 | 0.79 |
 
+### Warm, time to full data (block medians)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A1 -> B1 | 467 | 514 | 47 | 1.10 | 30.2 | 32.4 | 1.07 |
+| A2 -> B2 | 493 | 457 | -36 | 0.93 | 33.5 | 26.3 | 0.79 |
+
+B cached rows shown before full data: median 65 [55-86] n=6; per launch: 66, 65, 65, 60, 55, 86
+
 ### Warm, load proxy and drift per block
 
 | block | first launch | n | app_delegate_init | mapMs | storeMs | frame | thumbs |
@@ -277,6 +343,16 @@ B cache launch line (medians): readMs 8.8, accountsMs 5.5, historyMs 27.8, repla
 | A1 -> B1 | 1,821 | 1,653 | -168 | 0.91 | 1,882 | 1,660 | -223 | 0.88 | 36.3 | 27.0 | 0.74 |
 | A2 -> B2 | 4,191 | 1,991 | -2,200 | 0.48 | 4,252 | 1,996 | -2,256 | 0.47 | 50.9 | 52.3 | 1.03 |
 | A3 -> B3 | 2,950 | 1,989 | -960 | 0.67 | 2,994 | 1,993 | -1,001 | 0.67 | 39.1 | 30.9 | 0.79 |
+
+### Cold, time to full data (paired launches)
+
+| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A | A mapMs | B mapMs | mapMs B/A |
+|---|---|---|---|---|---|---|---|
+| A1 -> B1 | 1,821 | 1,692 | -129 | 0.93 | 36.3 | 27.0 | 0.74 |
+| A2 -> B2 | 4,191 | 2,030 | -2,160 | 0.48 | 50.9 | 52.3 | 1.03 |
+| A3 -> B3 | 2,950 | 3,807 | 857 | 1.29 | 39.1 | 30.9 | 0.79 |
+
+B cached rows shown before full data: median 40 [38-1,817] n=3; per launch: 38, 40, 1,817
 
 ### Cold, load proxy per launch
 

@@ -166,6 +166,36 @@ PAIR_HEADER = ("| pair | A frame | B frame | B-A | B/A | A thumbs | B thumbs | B
                "| A mapMs | B mapMs | mapMs B/A |\n|---|---|---|---|---|---|---|---|---|---|---|---|")
 
 
+def full_data_lines(pairs):
+    """Time to full data: B's first loaded frame (its full-fetch rows) against
+    A's first populated frame (A's rows always come from the full fetch)."""
+    rows, out = [], []
+    for a, b, a_name, b_name in pairs:
+        d, r = diff(b["loaded"], a["frame"]), ratio(b["loaded"], a["frame"])
+        if d is not None:
+            out.append((d, r))
+        rows.append(f"| {a_name} -> {b_name} | {fmt(a['frame'])} | {fmt(b['loaded'])} | {fmt(d)} | "
+                    f"{fmt(r, 2)} | {fmt(a['map'], 1)} | {fmt(b['map'], 1)} | {load_change(b['map'], a['map'])} |")
+    return rows, out
+
+
+FULL_HEADER = ("| pair | A full data (first populated frame) | B full data (first loaded frame) | B-A | B/A "
+               "| A mapMs | B mapMs | mapMs B/A |\n|---|---|---|---|---|---|---|---|")
+
+
+def cached_shown(b_runs):
+    """Per B launch: how long the cached rows showed before the full data."""
+    return [b["loaded"] - b["frame"] for b in b_runs if b["loaded"] is not None and b["frame"] is not None]
+
+
+def cached_shown_line(b_runs):
+    shown = cached_shown(b_runs)
+    if not shown:
+        return "—"
+    return (f"median {fmt(statistics.median(shown))} [{fmt(min(shown))}-{fmt(max(shown))}] n={len(shown)}; "
+            f"per launch: {', '.join(fmt(value) for value in shown)}")
+
+
 def overall_table(a_runs, b_runs):
     lines = ["| metric | A (baseline) median [min-max] n | B (cache) median [min-max] n | B/A | B-A |",
              "|---|---|---|---|---|"]
@@ -224,27 +254,46 @@ def main(parser_path, log_dir, out_dir=None):
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             render(parser, log_dir)
-        with open(os.path.join(out_dir, "slowed-host-summary.md"), "w", encoding="utf-8") as handle:
-            handle.write(buffer.getvalue())
+        path = os.path.join(out_dir, "slowed-host-summary.md")
+        # Keep the hand-written header (everything before the generated part).
+        header = ""
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as handle:
+                existing = handle.read()
+            marker = existing.find(GENERATED_MARKER)
+            if marker > 0:
+                header = existing[:marker]
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(header + buffer.getvalue())
     else:
         render(parser, log_dir)
 
 
+GENERATED_MARKER = "## Paired differences (the main result)"
+
+
 def render(parser, log_dir):
-    print("## Paired differences (the main result)\n")
+    print(f"{GENERATED_MARKER}\n")
     print("Median of the per-pair B-A difference and of the per-pair B/A ratio, in ms after app init.\n")
     print("| tab | mode | pairs | frame: median B-A | frame: median B/A | thumbs: median B-A | thumbs: median B/A | pairs flagged (mapMs B/A > 1.5x or < 1/1.5) |")
     print("|---|---|---|---|---|---|---|---|")
     details = []
+    full_summary = []
     for tab, title, list_name in TABS:
         blocks = warm_blocks(parser, log_dir, tab, list_name)
-        block_medians = {key: {m: median(runs, m) for m in ("frame", "thumbs", "map", "init")}
+        block_medians = {key: {m: median(runs, m) for m in ("frame", "loaded", "thumbs", "map", "init")}
                          for key, runs in blocks.items()}
-        warm_rows, warm_out = paired_lines(
-            [(block_medians[("A", n)], block_medians[("B", n)], f"A{n}", f"B{n}") for n in (1, 2)], "A", "B")
+        warm_pairs = [(block_medians[("A", n)], block_medians[("B", n)], f"A{n}", f"B{n}") for n in (1, 2)]
+        warm_rows, warm_out = paired_lines(warm_pairs, "A", "B")
+        warm_full_rows, warm_full_out = full_data_lines(warm_pairs)
         runs, failed = cold_launches(parser, log_dir, tab, list_name)
-        pairs = cold_pairs(runs)
-        cold_rows, cold_out = paired_lines([(a, b, a["name"], b["name"]) for a, b in pairs], "A", "B")
+        pairs = [(a, b, a["name"], b["name"]) for a, b in cold_pairs(runs)]
+        cold_rows, cold_out = paired_lines(pairs, "A", "B")
+        cold_full_rows, cold_full_out = full_data_lines(pairs)
+        b_warm_runs = blocks[("B", 1)] + blocks[("B", 2)]
+        b_cold_runs = [run for run in runs if run["build"] == "B"]
+        full_summary.append((title, "warm (block medians)", warm_full_rows, warm_full_out, b_warm_runs))
+        full_summary.append((title, "cold", cold_full_rows, cold_full_out, b_cold_runs))
         for mode, out, rows in (("warm (block medians)", warm_out, warm_rows), ("cold", cold_out, cold_rows)):
             flagged = sum(1 for row in rows if "FLAG" in row)
             cells = [title, mode, str(len(rows))]
@@ -254,9 +303,27 @@ def render(parser, log_dir):
                 cells += [fmt(statistics.median(d)) if d else "—", fmt(statistics.median(r), 2) if r else "—"]
             cells.append(str(flagged))
             print("| " + " | ".join(cells) + " |")
-        details.append((title, blocks, block_medians, warm_rows, runs, failed, cold_rows))
+        details.append((title, blocks, block_medians, warm_rows, runs, failed, cold_rows,
+                        warm_full_rows, cold_full_rows))
 
-    for title, blocks, block_medians, warm_rows, runs, failed, cold_rows in details:
+    print("\n## Time to full data (paired)\n")
+    print("B's first loaded frame (its full-fetch rows) minus A's first populated frame (A's rows always come "
+          "from the full fetch), in ms after app init, with the same pairs as above. \"Cached rows shown\" is, "
+          "per B launch, first loaded frame minus first populated frame: how long the cached rows were on "
+          "screen before the full data.\n")
+    print("| tab | mode | pairs | full data: median B-A | full data: median B/A | pairs flagged | B cached rows shown (ms) |")
+    print("|---|---|---|---|---|---|---|")
+    for title, mode, rows, out, b_runs in full_summary:
+        d = [x for x, _ in out]
+        r = [y for _, y in out if y is not None]
+        shown = cached_shown(b_runs)
+        shown_cell = (f"{fmt(statistics.median(shown))} [{fmt(min(shown))}-{fmt(max(shown))}] n={len(shown)}"
+                      if shown else "—")
+        print(f"| {title} | {mode} | {len(rows)} | {fmt(statistics.median(d)) if d else '—'} | "
+              f"{fmt(statistics.median(r), 2) if r else '—'} | {sum(1 for row in rows if 'FLAG' in row)} | "
+              f"{shown_cell} |")
+
+    for title, blocks, block_medians, warm_rows, runs, failed, cold_rows, warm_full_rows, cold_full_rows in details:
         a_warm = blocks[("A", 1)] + blocks[("A", 2)]
         b_warm = blocks[("B", 1)] + blocks[("B", 2)]
         a_cold = [run for run in runs if run["build"] == "A"]
@@ -268,7 +335,11 @@ def render(parser, log_dir):
         print("### Warm, paired blocks (block medians)\n")
         print(PAIR_HEADER)
         print("\n".join(warm_rows))
-        print("\n### Warm, load proxy and drift per block\n")
+        print("\n### Warm, time to full data (block medians)\n")
+        print(FULL_HEADER)
+        print("\n".join(warm_full_rows))
+        print(f"\nB cached rows shown before full data: {cached_shown_line(b_warm)}\n")
+        print("### Warm, load proxy and drift per block\n")
         print("| block | first launch | n | app_delegate_init | mapMs | storeMs | frame | thumbs |")
         print("|---|---|---|---|---|---|---|---|")
         for build in ("A", "B"):
@@ -286,7 +357,11 @@ def render(parser, log_dir):
         print("### Cold, paired launches\n")
         print(PAIR_HEADER)
         print("\n".join(cold_rows))
-        print("\n### Cold, load proxy per launch\n")
+        print("\n### Cold, time to full data (paired launches)\n")
+        print(FULL_HEADER)
+        print("\n".join(cold_full_rows))
+        print(f"\nB cached rows shown before full data: {cached_shown_line(b_cold)}\n")
+        print("### Cold, load proxy per launch\n")
         print("| launch | time | app_delegate_init | mapMs | storeMs | full fetches | frame | cached | thumbs |")
         print("|---|---|---|---|---|---|---|---|---|")
         for run in runs:
