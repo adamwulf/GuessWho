@@ -26,10 +26,22 @@ final class LocalWriteGeneration: @unchecked Sendable {
 final class CorpusWalkStop: @unchecked Sendable {
     private let lock = NSLock()
     private var stopped = false
+    private var finished = false
 
-    func stop() {
+    /// Asks the walk to stop. Returns true when the walk was still running,
+    /// false when it had already finished (its result is then just unused).
+    @discardableResult
+    func stop() -> Bool {
         lock.lock()
+        defer { lock.unlock() }
         stopped = true
+        return !finished
+    }
+
+    /// Called by the walk when it returns or throws.
+    func markFinished() {
+        lock.lock()
+        finished = true
         lock.unlock()
     }
 

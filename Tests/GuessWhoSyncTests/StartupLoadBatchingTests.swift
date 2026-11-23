@@ -413,7 +413,7 @@ struct StartupLoadBatchingTests {
     }
 
     @Test
-    func aStoppedFileSystemCorpusWalkThrowsBeforeReading() throws {
+    func aStoppedLocalFileSystemCorpusWalkThrows() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("gw-walk-stop-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -459,6 +459,8 @@ struct StartupLoadBatchingTests {
         )
         await waitUntil { walk.stop.isStopped }
         #expect(walk.stop.isStopped)
+        // Still reading when stopped: no read was wasted.
+        #expect(walk.report.earlyWalk == "stopped")
 
         sidecars.releaseListing()
         // Stopped right after its listing: it reads no envelope.
@@ -552,11 +554,16 @@ struct StartupLoadBatchingTests {
 
     // MARK: - Helpers
 
+    /// Holds an observer token the observer's own block removes.
+    private final class ObserverToken: @unchecked Sendable {
+        var token: NSObjectProtocol?
+    }
+
     private func post(_ changeSet: ContactChangeSet, to repository: ContactsRepository, on center: NotificationCenter) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            var token: NSObjectProtocol?
-            token = center.addObserver(forName: .contactsRepositoryDidReload, object: repository, queue: nil) { _ in
-                if let token { center.removeObserver(token) }
+            let observer = ObserverToken()
+            observer.token = center.addObserver(forName: .contactsRepositoryDidReload, object: repository, queue: nil) { _ in
+                if let token = observer.token { center.removeObserver(token) }
                 continuation.resume()
             }
             center.post(

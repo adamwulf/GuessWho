@@ -157,8 +157,10 @@ the first rows is therefore `app_delegate_init → contacts_list_first_populated
 
 ## 4. Changes
 
-All behavior-preserving; each has tests in
-`Tests/GuessWhoSyncTests/StartupLoadBatchingTests.swift`.
+All behavior-preserving. Tests are in
+`Tests/GuessWhoSyncTests/StartupLoadBatchingTests.swift`, plus the
+prefetch-join test in `CNContactStoreAdapterTests.swift` and the in-claim walk
+stop in `FileSystemSidecarStoreTests.swift`.
 
 1. **Batched thumbnail reads** (`ContactThumbnailBatcher`,
    `ContactStoreProtocol.loadThumbnailImageData(localIDs:)`). The rows'
@@ -178,14 +180,18 @@ All behavior-preserving; each has tests in
    (`localWriteGeneration`); if any landed while the walk ran, the reload walks
    again exactly as before, so a stamp or link written during the fetch is
    never hidden. Remote changes still supersede through `refreshGeneration`,
-   and advancing it now also stops the early walk before it reads more files
-   (`CorpusWalkStop`), because nothing will use its result. On iCloud storage
-   the file watcher's launch-time full refresh often lands during the fetch
-   (the benchmark used a local root, which has no watcher); there the old code
-   skipped the reload's walk, and the stop keeps the overlap from adding one.
+   and advancing it also stops the early walk if it is still reading
+   (`CorpusWalkStop`), because nothing will use its result. One cost remains:
+   on iCloud storage the file watcher's launch-time full refresh can land
+   during the fetch (the benchmark used a local root, which has no watcher).
+   The old code then skipped the reload's walk. Now, if the early walk had
+   already finished by then, its read is discarded and that launch reads the
+   sidecar corpus once more than before, off the main thread and off the
+   critical path. The breadcrumb tells the cases apart (§7).
 4. **Sort keys computed once per contact** for list sorts, with the same
-   comparator, so the order is unchanged (People snapshot build 46.6 → 31.9 ms
-   warm, on every reload post — including the one each contact open causes).
+   comparator, so the order is unchanged (People snapshot build 46.4 → 32.1 ms
+   warm, median `list: first rows buildMs` in the committed tables, on every
+   reload post — including the one each contact open causes).
 5. **Launch prefetch** (`ContactsRepository.prefetchForLaunch()`): when access
    is already granted, the launch fetch starts before the scene is built and
    the reload joins it through the adapter's single-flight (logs show one
@@ -248,6 +254,11 @@ thread. The fetch is 83% of it.
 3. **Main-thread publish** (~54 ms warm): 32 ms building the sorted sections
    (mostly `localizedCaseInsensitiveCompare`) and 21 ms in the diffable apply.
    Small next to the fetch.
+4. **The early walk on iCloud storage is unmeasured.** The simulator had no
+   iCloud account (by design), so the file watcher never ran. On a device
+   where the watcher's launch pass usually lands after the early walk
+   finished, the overlap adds one background corpus walk per launch (§4,
+   item 3); the `earlyWalk` breadcrumb shows how often (§7).
 
 Measured and rejected: list-keys-first two-phase fetch (saves ~60 ms, makes
 cached contacts partial), parallel identifier slices (slower), non-unified
@@ -275,21 +286,33 @@ the Events list) answers the same questions without any benchmark flag:
 
 - `startup milestone` lines: `contacts_list_first_populated_frame` minus
   `app_delegate_init` is the app-attributable time to the first rows, but only
-  when its `openedBeforeContactsLoaded=true`. The list milestones fire the
-  first time the People list shows rows, so when the app opens on another tab
-  (state restoration, or the iPhone's Favorites default) they mark when People
-  was first visited instead, and say `false`. `contacts_reload_finished` is
-  the tab-independent one.
+  when its `openedBeforeContactsLoaded=true`. Both the iPhone and the Mac open
+  on Favorites unless state restoration picks another section. When People is
+  not the launch screen, the list milestones fire at the first list update
+  after People is on screen, which can be much later or never in that process,
+  and say `false`. `contacts_reload_finished` is the tab-independent one.
 - `full contact fetch started` then `joined callers=2`: the prefetch worked.
   Two `started` lines in one launch would mean the reload missed it.
 - `contacts reload phases`: `earlyWalk` says what happened to the walk
-  started with the fetch. `used` is the normal case. `rewalked` means a local
-  sidecar write (or a failed walk) during the fetch forced a second walk.
-  `superseded` means a newer refresh (on iCloud, usually the file watcher's
-  launch-time pass) made the reload's projection moot, so the walk was stopped
-  and that refresh provides it. `projectionWalkMs` is the time after the fetch
-  until the projection was ready, so with `used` it is only the wait for an
-  early walk still running when the fetch ended.
+  started with the fetch.
+  - `used`: its result was used (local storage, or no refresh landed during
+    the fetch).
+  - `rewalked`: a local sidecar write (or a failed walk) during the fetch
+    forced a second walk; a failed walk also logs `early contacts projection
+    walk failed`.
+  - `stopped`: a newer refresh made the reload's projection moot while the
+    walk was still reading, so it stopped; nothing was wasted.
+  - `superseded`: the same, but the walk had already finished, so its read
+    was wasted: that launch read the corpus once more than before this change
+    (off the main thread).
+  After `stopped` or `superseded` the newer refresh provides the projection.
+  On iCloud, either is expected when the file watcher's launch-time pass lands
+  during the fetch. If `superseded` turns out to be the usual result on a
+  device, the overlap costs that device one background walk per launch and
+  saves it nothing, which would argue for not starting the walk early there.
+  `projectionWalkMs` (logged when the reload walked or used its early walk)
+  is the time after the fetch until the projection was ready, so with `used`
+  it is only the wait for an early walk still running when the fetch ended.
 - `batched thumbnail read missed a record; reading it alone`: a batch didn't
   return an identifier it was asked for. Rare is fine (a contact deleted
   mid-scroll); frequent would mean unified identifiers don't round-trip on
