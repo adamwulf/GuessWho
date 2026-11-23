@@ -376,27 +376,44 @@ enum StartupBenchmark {
         photoLoader: ContactPhotoLoader,
         repository: ContactsRepository
     ) {
-        Task { @MainActor in
-            let started = DispatchTime.now().uptimeNanoseconds
-            // Painted from the launch cache: these are the seed photos, and the
-            // live ones are measured once the full fetch lands (below).
-            let paintedFromCache = repository.isShowingProvisionalContacts
-            var loaded = 0
-            // All loads start at once, as the cells' own loads do.
-            let loads = visibleIDs.map { id in
-                Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
-            }
-            for load in loads {
-                if await load.value { loaded += 1 }
-            }
+        // Painted from the launch cache: the cells read their seed photos
+        // synchronously while being configured for this very frame, so the
+        // photos on screen now are the seeds in memory, counted right here.
+        // The live ones are measured once the full fetch lands (below).
+        let paintedFromCache = repository.isShowingProvisionalContacts
+        if paintedFromCache {
+            let seeded = visibleIDs.filter { photoLoader.seedThumbnail(for: $0) != nil }.count
+            let withPhotoFlag = visibleIDs.filter { repository.listContact(id: $0)?.imageDataAvailable == true }.count
             log.info("bench visible thumbnails ready", [
                 "list": "\(launchTab)",
                 "visibleRows": visibleIDs.count,
-                "withPhoto": loaded,
-                "fromCache": paintedFromCache,
-                "durationMs": LoadTiming.milliseconds(since: started),
+                "withPhoto": seeded,
+                "rowsFlaggedWithPhoto": withPhotoFlag,
+                "fromCache": true,
+                "durationMs": 0,
                 "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
             ])
+        }
+        Task { @MainActor in
+            if !paintedFromCache {
+                let started = DispatchTime.now().uptimeNanoseconds
+                var loaded = 0
+                // All loads start at once, as the cells' own loads do.
+                let loads = visibleIDs.map { id in
+                    Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
+                }
+                for load in loads {
+                    if await load.value { loaded += 1 }
+                }
+                log.info("bench visible thumbnails ready", [
+                    "list": "\(launchTab)",
+                    "visibleRows": visibleIDs.count,
+                    "withPhoto": loaded,
+                    "fromCache": false,
+                    "durationMs": LoadTiming.milliseconds(since: started),
+                    "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
+                ])
+            }
             if paintedFromCache {
                 await repository.waitUntilInitialLoadCompletes()
                 var live = 0
