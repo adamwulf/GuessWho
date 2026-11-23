@@ -103,6 +103,12 @@ def parse_run(path):
                 fields.get("sinceProcessStartMs"))
             metrics["photos: visible rows"] = number(fields.get("visibleRows"))
             metrics["photos: visible rows with photo"] = number(fields.get("withPhoto"))
+        elif msg == "bench visible thumbnails verified":
+            # Builds with the startup cache: the rows' live thumbnails, after
+            # the seeds the cached paint showed.
+            metrics["photos: visible thumbnails verified (ms since process start)"] = number(
+                fields.get("sinceProcessStartMs"))
+            metrics["photos: visible rows with live photo"] = number(fields.get("withPhoto"))
         elif msg == "bench fetch experiment":
             variant = fields.get("variant")
             metrics[f"fetch experiment: {variant} medianMs"] = number(fields.get("medianMs"))
@@ -129,6 +135,15 @@ def parse_run(path):
         metrics["derived: app init -> first populated frame ms"] = frame - init
     if init is not None and thumbs is not None:
         metrics["derived: app init -> visible thumbnails ready ms"] = thumbs - init
+    # Per list (--bench-tab): People's milestones are contacts_list_*, the
+    # others favorites_list_* and organizations_list_*.
+    for name in ("contacts_list", "favorites_list", "organizations_list"):
+        listed = metrics.get(f"milestone: {name}_first_populated_frame (ms since process start)")
+        if init is not None and listed is not None:
+            metrics[f"derived: app init -> {name} first populated frame ms"] = listed - init
+    verified = metrics.get("photos: visible thumbnails verified (ms since process start)")
+    if init is not None and verified is not None:
+        metrics["derived: app init -> visible thumbnails verified ms"] = verified - init
     return metrics
 
 

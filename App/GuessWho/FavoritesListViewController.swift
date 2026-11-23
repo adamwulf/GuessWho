@@ -1,5 +1,6 @@
 import UIKit
 import EventKit
+import GuessWhoLogging
 import GuessWhoSync
 
 /// UIKit Favorites list for the Catalyst 3-column shell. Single-section
@@ -62,6 +63,14 @@ final class FavoritesListViewController: UIViewController {
     private var pendingGuidesSnapshot: Task<Void, Never>?
     private static let guidesSnapshotDebounce: Duration = .milliseconds(300)
 
+    /// First-rows launch milestones — see `recordStartupSnapshot(items:)`.
+    private var hasRecordedFirstPopulatedFrame = false
+    private var openedBeforeContactsLoaded = false
+
+    #if targetEnvironment(simulator)
+    private static let benchLog = GuessWhoLog.logger("app.startup-bench")
+    #endif
+
     init(
         store: FavoritesListStore,
         service: SyncService,
@@ -96,6 +105,7 @@ final class FavoritesListViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        openedBeforeContactsLoaded = !repository.hasCompletedInitialLoad
 
         configureTableView()
         configureEmptyState()
@@ -335,6 +345,55 @@ final class FavoritesListViewController: UIViewController {
         dataSource.apply(snapshot, animatingDifferences: animated)
 
         emptyLabel.isHidden = !items.isEmpty
+        recordStartupSnapshot(items: items)
+    }
+
+    /// Favorites' first-rows launch milestones. Its rows exist before Contacts
+    /// answers — a contact favorite reads "Unavailable" until then — so the
+    /// milestone is the first applied snapshot in which every contact favorite
+    /// resolved: the first frame that shows the user's people by name. Fires
+    /// once per process; `openedBeforeContactsLoaded` says whether it measured
+    /// launch (see `ContactsListViewController.recordStartupSnapshot`).
+    private func recordStartupSnapshot(items: [FavoriteListItem]) {
+        let contactItems = items.filter { $0.kind == .contact }
+        let resolved = contactItems.filter { $0.contact != nil }.count
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.isMeasuring(.favorites) {
+            Self.benchLog.info("bench list snapshot", [
+                "list": "favorites",
+                "rows": items.count,
+                "contactRows": contactItems.count,
+                "resolvedContactRows": resolved,
+                "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
+            ])
+        }
+        #endif
+        guard !hasRecordedFirstPopulatedFrame, viewIfLoaded?.window != nil,
+              resolved > 0, resolved == contactItems.count else { return }
+        hasRecordedFirstPopulatedFrame = true
+        let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        StartupMilestone.record("favorites_list_first_snapshot", [
+            "rows": "\(items.count)",
+            "contactRows": "\(resolved)",
+            "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+        ])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let visibleIDs = (self.tableView.indexPathsForVisibleRows ?? []).compactMap { indexPath in
+                self.dataSource.itemIdentifier(for: indexPath).flatMap { self.favoriteItemsByID[$0]?.contact?.contactID }
+            }
+            StartupMilestone.record("favorites_list_first_populated_frame", [
+                "visibleRows": "\(self.tableView.indexPathsForVisibleRows?.count ?? 0)",
+                "visibleContacts": "\(visibleIDs.count)",
+                "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+            ])
+            #if targetEnvironment(simulator)
+            if StartupBenchmark.isMeasuring(.favorites) {
+                StartupBenchmark.measurePhotos(
+                    visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
+            }
+            #endif
+        }
     }
 
     /// The row context menu, routed by kind through `FavoriteContextMenuRouter`.

@@ -1774,8 +1774,10 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
             tabs.selectedIndex = index
         }
         #if targetEnvironment(simulator)
-        // Startup benchmark: the People list is the screen being measured.
-        if StartupBenchmark.isStartupBenchRun, let index = SidebarTab.allCases.firstIndex(of: .people) {
+        // Startup benchmark: open on the list being measured (People unless
+        // `--bench-tab` names Favorites or Organizations).
+        if StartupBenchmark.isStartupBenchRun,
+           let index = SidebarTab.allCases.firstIndex(of: StartupBenchmark.launchTab) {
             tabs.selectedIndex = index
         }
         #endif

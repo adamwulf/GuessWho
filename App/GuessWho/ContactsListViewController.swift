@@ -534,8 +534,9 @@ final class ContactsListViewController: UIViewController {
     /// screen; `openedBeforeContactsLoaded` in their context says which.
     private func recordStartupSnapshot(rows: Int, buildMs: Double, applyMs: Double, animated: Bool) {
         #if targetEnvironment(simulator)
-        if StartupBenchmark.isStartupBenchRun {
+        if StartupBenchmark.isMeasuring(.people) {
             Self.benchLog.info("bench list snapshot", [
+                "list": "people",
                 "rows": rows,
                 "buildMs": String(format: "%.1f", buildMs),
                 "applyMs": String(format: "%.1f", applyMs),
@@ -562,7 +563,7 @@ final class ContactsListViewController: UIViewController {
                 "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
             ])
             #if targetEnvironment(simulator)
-            if StartupBenchmark.isStartupBenchRun {
+            if StartupBenchmark.isMeasuring(.people) {
                 StartupBenchmark.measurePhotos(
                     visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
             }

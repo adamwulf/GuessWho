@@ -1,4 +1,5 @@
 import UIKit
+import GuessWhoLogging
 import GuessWhoSync
 
 /// UIKit Organizations list for the Catalyst 3-column shell. Mirrors
@@ -70,6 +71,15 @@ final class OrganizationsListViewController: UIViewController {
     /// See `ContactsListViewController.pendingSelection`.
     private let pendingSelection = PendingRowSelection<ContactID>()
 
+    /// First-rows launch milestones — see
+    /// `ContactsListViewController.hasRecordedFirstPopulatedFrame`.
+    private var hasRecordedFirstPopulatedFrame = false
+    private var openedBeforeContactsLoaded = false
+
+    #if targetEnvironment(simulator)
+    private static let benchLog = GuessWhoLog.logger("app.startup-bench")
+    #endif
+
     init(
         repository: ContactsRepository,
         photoLoader: ContactPhotoLoader,
@@ -99,6 +109,7 @@ final class OrganizationsListViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        openedBeforeContactsLoaded = !repository.hasCompletedInitialLoad
 
         configureTableView()
         configureSearch()
@@ -369,6 +380,7 @@ final class OrganizationsListViewController: UIViewController {
     }
 
     private func applySnapshot(animated: Bool) {
+        let buildStartedAt = DispatchTime.now().uptimeNanoseconds
         let sections = repository.organizationRowSectionIDs
         sectionLetters = sections.map { $0.0 }
         // Cache the phantom set for this snapshot so the cell provider and the
@@ -423,11 +435,57 @@ final class OrganizationsListViewController: UIViewController {
         }
         renderedContacts = rendered
 
+        let buildMs = LoadTiming.milliseconds(since: buildStartedAt)
+        let applyStartedAt = DispatchTime.now().uptimeNanoseconds
         dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
             self?.applyPendingSelection()
         }
+        recordStartupSnapshot(rows: snapshot.numberOfItems, buildMs: buildMs,
+                              applyMs: LoadTiming.milliseconds(since: applyStartedAt), animated: animated)
 
         updateEmptyState()
+    }
+
+    /// The Organizations list's first-rows milestones; see
+    /// `ContactsListViewController.recordStartupSnapshot`.
+    private func recordStartupSnapshot(rows: Int, buildMs: Double, applyMs: Double, animated: Bool) {
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.isMeasuring(.organizations) {
+            Self.benchLog.info("bench list snapshot", [
+                "list": "organizations",
+                "rows": rows,
+                "buildMs": String(format: "%.1f", buildMs),
+                "applyMs": String(format: "%.1f", applyMs),
+                "animated": animated,
+                "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
+            ])
+        }
+        #endif
+        guard rows > 0, !hasRecordedFirstPopulatedFrame, viewIfLoaded?.window != nil else { return }
+        hasRecordedFirstPopulatedFrame = true
+        let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        StartupMilestone.record("organizations_list_first_snapshot", [
+            "rows": "\(rows)",
+            "buildMs": String(format: "%.1f", buildMs),
+            "applyMs": String(format: "%.1f", applyMs),
+            "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+        ])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // Phantom rows have no photo; only records are measured.
+            let visibleIDs = (self.tableView.indexPathsForVisibleRows ?? []).compactMap { self.recordID(at: $0) }
+            StartupMilestone.record("organizations_list_first_populated_frame", [
+                "visibleRows": "\(self.tableView.indexPathsForVisibleRows?.count ?? 0)",
+                "visibleRecords": "\(visibleIDs.count)",
+                "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+            ])
+            #if targetEnvironment(simulator)
+            if StartupBenchmark.isMeasuring(.organizations) {
+                StartupBenchmark.measurePhotos(
+                    visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
+            }
+            #endif
+        }
     }
 
     private func updateEmptyState() {

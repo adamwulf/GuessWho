@@ -21,17 +21,36 @@ import UniformTypeIdentifiers
 ///   refuses to run unless the simulator's own UDID equals `udid` and its
 ///   device name starts with `GuessWho-StartupBench`, so it can only ever
 ///   touch a dedicated benchmark simulator.
-/// * `--startup-bench` opens the iPhone shell on the People tab (so the
-///   contacts list is the first screen) and, once the list first shows rows,
-///   measures how long the visible rows' thumbnails take, then the per-photo
-///   cost of thumbnail and full-size loads. Results are `app.startup-bench`
-///   log lines.
+/// * `--startup-bench` opens the iPhone shell on the People tab (or the tab
+///   `--bench-tab favorites|people|organizations` names) and, once that list
+///   first shows its rows, measures how long the visible rows' thumbnails
+///   take, then the per-photo cost of thumbnail and full-size loads. Results
+///   are `app.startup-bench` log lines.
 enum StartupBenchmark {
     static let deviceNamePrefix = "GuessWho-StartupBench"
     private static let log = GuessWhoLog.logger("app.startup-bench")
 
     static var isStartupBenchRun: Bool {
         ProcessInfo.processInfo.arguments.contains("--startup-bench")
+    }
+
+    /// The list a `--startup-bench` run opens on and measures:
+    /// `--bench-tab favorites|people|organizations`, People when absent.
+    static var launchTab: SidebarTab {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--bench-tab"), index + 1 < arguments.count else {
+            return .people
+        }
+        switch arguments[index + 1] {
+        case "favorites": return .favorites
+        case "organizations": return .organizations
+        default: return .people
+        }
+    }
+
+    /// Whether this run measures `tab`'s list.
+    static func isMeasuring(_ tab: SidebarTab) -> Bool {
+        isStartupBenchRun && launchTab == tab
     }
 
     struct SeedRequest {
@@ -368,6 +387,7 @@ enum StartupBenchmark {
                 if await load.value { loaded += 1 }
             }
             log.info("bench visible thumbnails ready", [
+                "list": "\(launchTab)",
                 "visibleRows": visibleIDs.count,
                 "withPhoto": loaded,
                 "durationMs": LoadTiming.milliseconds(since: started),
