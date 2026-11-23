@@ -115,7 +115,39 @@ public actor InMemoryContactStore: ContactStoreProtocol {
     /// resolution to the protocol extension's async default whenever it is
     /// called on this concrete type, so the default would answer instead.
     public func fetchAllWithHistoryToken() async throws -> ContactFetchResult {
-        ContactFetchResult(contacts: try fetchAll(), historyToken: Self.encodeToken(nextOpSeq - 1))
+        await waitWhileHeld(.fullFetch)
+        return ContactFetchResult(contacts: try fetchAll(), historyToken: Self.encodeToken(nextOpSeq - 1))
+    }
+
+    // MARK: - Holds (launch-order tests)
+
+    /// Test hooks that hold every `fetchAllWithHistoryToken()` (so every
+    /// full-fetch path built on it) or every `listSnapshotChanges(since:)`
+    /// until released, to fix which of the launch's fetch and its cache proof
+    /// finishes first. A call made while not held runs at once.
+    private enum Hold { case fullFetch, listSnapshotChanges }
+    /// A held path maps to the calls waiting on it; an absent one runs.
+    private var holds: [Hold: [CheckedContinuation<Void, Never>]] = [:]
+
+    public func holdFullFetches() { hold(.fullFetch) }
+    public func releaseFullFetches() { release(.fullFetch) }
+    public func holdListSnapshotChanges() { hold(.listSnapshotChanges) }
+    public func releaseListSnapshotChanges() { release(.listSnapshotChanges) }
+
+    private func hold(_ hold: Hold) {
+        if holds[hold] == nil { holds[hold] = [] }
+    }
+
+    private func release(_ hold: Hold) {
+        let waiting = holds.removeValue(forKey: hold) ?? []
+        for continuation in waiting { continuation.resume() }
+    }
+
+    private func waitWhileHeld(_ hold: Hold) async {
+        guard holds[hold] != nil else { return }
+        await withCheckedContinuation { continuation in
+            holds[hold]?.append(continuation)
+        }
     }
 
     /// Models limited access, which `contactsAuthorizationStatus()` reports
@@ -370,6 +402,7 @@ public actor InMemoryContactStore: ContactStoreProtocol {
 
     /// The snapshot form: every author, our own included.
     public func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
+        await waitWhileHeld(.listSnapshotChanges)
         listSnapshotHistoryReads += 1
         if let error = listSnapshotChangesError { throw error }
         return try changes(since: token, excluding: [])

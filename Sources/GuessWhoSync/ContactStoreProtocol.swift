@@ -151,7 +151,18 @@ public protocol ContactStoreProtocol: Actor {
     /// Unlike `changes(since:)` it INCLUDES GuessWho's own writes: the cache
     /// predates them, so they must replay. `requiresFullReload` means the
     /// token can't be honored (expired, truncated, database reset).
+    ///
+    /// This and the two `listSnapshot…` reads below are the launch proof's
+    /// Contacts reads. They run BESIDE the launch's full fetch, never queued
+    /// behind it or ahead of it: the cached rows paint only if the proof
+    /// finishes first, and the full fetch must not wait for them.
     func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet
+
+    /// `fetchSources()` for the launch proof (see `listSnapshotChanges`).
+    func listSnapshotSources() async throws -> [ContactSource]
+
+    /// `fetch(localIDs:)` for the launch proof (see `listSnapshotChanges`).
+    func listSnapshotContacts(localIDs: [String]) async throws -> [String: Contact]
 }
 
 /// Contacts permission, with limited access distinct from full access.
@@ -197,6 +208,16 @@ public extension ContactStoreProtocol {
 
     func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
         ContactChangeSet(changes: [], newToken: token, requiresFullReload: true)
+    }
+
+    /// A store with no separate launch path reads its accounts as usual.
+    func listSnapshotSources() async throws -> [ContactSource] {
+        try await fetchSources()
+    }
+
+    /// A store with no separate launch path reads the records as usual.
+    func listSnapshotContacts(localIDs: [String]) async throws -> [String: Contact] {
+        try await fetch(localIDs: localIDs)
     }
 }
 

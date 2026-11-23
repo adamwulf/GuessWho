@@ -130,19 +130,27 @@ Relaunch, Contacts full access, snapshot present
    `ContactsRepository.apply(_:)` makes) and drop the seed photos (§5) of every
    contact it names, under the identity before and after.
 
-Then it starts the full fetch. `prefetchForLaunch()` also starts the sidecar
-corpus walk (timestamps and link counts) at the same moment instead of when the
-launch reload starts; the reload adopts that walk unless a sidecar change
-stopped it in between, in which case it walks as before.
+**The proof and the full fetch run side by side.** `prefetchForLaunch()` starts
+both at once, plus the sidecar corpus walk (timestamps and link counts), which
+the launch reload adopts unless a sidecar change stopped it in between. The
+proof's Contacts reads (steps 2–4: `listSnapshotSources()`,
+`listSnapshotChanges(since:)`, `listSnapshotContacts(localIDs:)`) run on the
+adapter's own launch-proof queue with a second `CNContactStore`, not on the
+serial queue the fetch uses, so neither waits for the other.
 
-The launch `reload()` awaits the pipeline, publishes the provisional rows, then
-fetches with `fetchAllForLaunch()`: it joins the prefetch's flight, or — new —
-takes the prefetch's result when that flight already finished alone with no
-store change signalled since it began (the benchmark's cold launches showed
-the scene setup outlasting the whole fetch, and the reload then fetched a
-second time). The fetch publishes as before and drops the provisional rows in
-the same main-actor turn, then saves a new snapshot off the main thread with
-the token read before that fetch.
+The launch `reload()` starts the cached paint as a side task and fetches with
+`fetchAllForLaunch()` at once: it joins the prefetch's flight, or — new — takes
+the prefetch's result when that flight already finished alone with no store
+change signalled since it began (the benchmark's cold launches showed the scene
+setup outlasting the whole fetch, and the reload then fetched a second time).
+The paint publishes the proved rows only if it gets there first: the fetch's
+return cancels it, so cached rows never appear once the real ones exist, and a
+proof that finishes after the fetch paints nothing. The fetch publishes as
+before and drops the provisional rows in the same main-actor turn, then saves a
+new snapshot off the main thread with the token read before that fetch. Every
+cache write after the fetch (that save, an access-loss wipe) waits for the
+proof, which may itself wipe the cache, so a wipe can never land on the new
+snapshot.
 
 The paint waits for the walk only when it changes which rows show or where: a
 time sort (timestamps) or a Linked filter (links). Otherwise the walk only adds
@@ -150,10 +158,8 @@ People and Organizations rows' "N links" captions, which then arrive with the
 full fetch; Favorites reads neither. On the benchmark simulator the walk takes
 ~90 ms beside the fetch.
 
-Steps 3–4 run before the full fetch on the adapter's serial queue, so they delay
-the authoritative data by the history read plus, only when Contacts changed
-while GuessWho was closed, one batched read (§8.2). A delta with more than 250
-updated records (one batch) skips the paint and goes straight to the fetch.
+A delta with more than 250 updated records (one batch) skips the paint; the
+fetch is already running.
 
 Ordering is stable: provisional and final lists use the same comparator, and a
 Contacts-identifier tie-break now follows the name tie-break, so two identically

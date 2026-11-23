@@ -92,8 +92,15 @@ final class SyncService {
             sidecarLocation: Self.resolveSidecarLocation(),
             deviceID: Self.stableDeviceID(),
             contactCursorURL: Self.contactCursorURL(),
-            contactListCache: ContactListCache(directory: Self.contactListCacheDirectory())
+            contactListCache: Self.makeContactListCache()
         )
+    }
+
+    private static func makeContactListCache() -> ContactListCache? {
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.disablesContactListCache { return nil }
+        #endif
+        return ContactListCache(directory: contactListCacheDirectory())
     }
 
     /// Designated initializer with every port injectable. Internal so

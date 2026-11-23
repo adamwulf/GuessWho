@@ -53,6 +53,14 @@ enum StartupBenchmark {
         isStartupBenchRun && launchTab == tab
     }
 
+    /// `--bench-no-list-cache`: this benchmark launch runs without the contact
+    /// list cache (no proof, no cached paint, no snapshot write), so one build
+    /// measures the launch with and without it. The files on disk are left as
+    /// they are for the next launch.
+    static var disablesContactListCache: Bool {
+        isStartupBenchRun && ProcessInfo.processInfo.arguments.contains("--bench-no-list-cache")
+    }
+
     struct SeedRequest {
         let count: Int
         let udid: String

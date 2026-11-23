@@ -639,26 +639,39 @@ public final class ContactsRepository: NSObject {
         } else {
             earlyWalk = startEarlyProjectionWalk(report: walkReport)
         }
-        // A launch with cached list rows paints them now, while the full
-        // fetch (already started by `prefetchForLaunch()`) runs.
+        // A launch with cached list rows paints them as soon as they are
+        // proved, beside the full fetch (already started by
+        // `prefetchForLaunch()`), never instead of waiting for it. The fetch's
+        // return cancels a paint that hasn't happened yet: the cached rows show
+        // only until the real ones exist.
+        var launchPaint: Task<Void, Never>?
         if !hasCompletedInitialLoad, let launchProvisional = listCacheState.launchProvisional {
             listCacheState.launchProvisional = nil
-            await publishLaunchProvisional(
-                launchProvisional,
-                earlyWalk: earlyWalk,
-                generation: generation,
-                contactGeneration: contactGeneration
-            )
-            clock.lap("provisionalMs")
+            launchPaint = Task { [weak self] in
+                await self?.publishLaunchProvisional(
+                    launchProvisional,
+                    earlyWalk: earlyWalk,
+                    generation: generation,
+                    contactGeneration: contactGeneration
+                )
+            }
+            listCacheState.launchPaint = launchPaint
         }
         var historyToken: Data?
         do {
             // The launch reload may take a launch prefetch that finished
             // before it got here (see `fetchAllForLaunch()`); later reloads
             // always fetch.
-            let fetched = hasCompletedInitialLoad
-                ? try await contactsStore.fetchAllWithHistoryToken()
-                : try await contactsStore.fetchAllForLaunch()
+            let fetched: ContactFetchResult
+            do {
+                fetched = hasCompletedInitialLoad
+                    ? try await contactsStore.fetchAllWithHistoryToken()
+                    : try await contactsStore.fetchAllForLaunch()
+            } catch {
+                launchPaint?.cancel()
+                throw error
+            }
+            launchPaint?.cancel()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
             setContacts(fetched.contacts)
@@ -877,22 +890,23 @@ public final class ContactsRepository: NSObject {
     /// adapter's store-change generation). A store without a single-flight
     /// simply fetches twice. Returns the task so a test can await it.
     ///
-    /// With a list cache, it first proves the saved list rows current
-    /// (`ContactListLaunch.prepare`) for the launch reload to paint, then
-    /// starts the fetch. The proof's change-history read and re-read run on
-    /// the same serial Contacts queue as the fetch, so they go first rather
-    /// than queue behind it.
+    /// With a list cache, it also starts proving the saved list rows current
+    /// (`ContactListLaunch.prepare`) for the launch reload to paint. The proof
+    /// and the fetch run side by side (the proof's Contacts reads have their
+    /// own path; see `listSnapshotChanges`): the fetch never waits for the
+    /// proof, and a proof that finishes after the fetch paints nothing.
     @discardableResult
     public func prefetchForLaunch() -> Task<Void, Never> {
         let store = contactsStore
         let log = Self.reloadLog
-        var provisional: Task<ContactListLaunch.Proof, Never>?
         if let listCache, !hasCompletedInitialLoad, listCacheState.launchProvisional == nil {
             let launch = Task.detached(priority: .userInitiated) {
                 await ContactListLaunch.prepare(store: store, cache: listCache)
             }
             listCacheState.launchProvisional = launch
-            provisional = launch
+            // Every cache write after this launch's fetch waits for the proof,
+            // which may itself wipe the cache: a save must land after it.
+            listCacheState.saveTail = Task { _ = await launch.value }
             // Under a time sort or a Linked filter the cached paint waits for
             // the sidecar walk (timestamps and link counts), so start it now
             // rather than when the launch reload starts after scene setup;
@@ -903,8 +917,7 @@ public final class ContactsRepository: NSObject {
                     report: ReloadWalkReport(earlyWalk: "superseded"))
             }
         }
-        return Task.detached(priority: .userInitiated) { [provisional] in
-            _ = await provisional?.value
+        return Task.detached(priority: .userInitiated) {
             guard await store.contactsAuthorizationStatus() == .authorized else { return }
             do {
                 _ = try await store.fetchAllWithHistoryToken()
@@ -939,7 +952,7 @@ public final class ContactsRepository: NSObject {
 
     /// Paint the launch's proved-current rows — after the early sidecar walk
     /// when the paint depends on it (see below). Skipped when a newer reload
-    /// took over or the full fetch already landed.
+    /// took over or the full fetch returned first (which cancels this task).
     private func publishLaunchProvisional(
         _ launch: Task<ContactListLaunch.Proof, Never>,
         earlyWalk: EarlyProjectionWalk?,
@@ -947,6 +960,9 @@ public final class ContactsRepository: NSObject {
         contactGeneration: Int
     ) async {
         let proof = await launch.value
+        // Too late: the fetch returned first. Its snapshot save sets the seed
+        // permission instead.
+        guard !Task.isCancelled else { return }
         listCacheState.seedWritesAllowed = proof.accessIsFull
         guard let rows = proof.rows else { return }
         // Only a time order (timestamps) or a Linked filter (links) changes
@@ -976,7 +992,8 @@ public final class ContactsRepository: NSObject {
                 uniqueKeysWithValues: (links?.counts ?? [:]).map { ($0.key.id, $0.value) }
             )
         }
-        guard contactGeneration == contactReloadGeneration, !hasCompletedInitialLoad else { return }
+        guard !Task.isCancelled, contactGeneration == contactReloadGeneration,
+              !hasCompletedInitialLoad else { return }
         listCacheState.provisional = ProvisionalContactList(rows)
         notificationCenter.post(name: .contactsRepositoryProvisionalListDidChange, object: self)
     }
@@ -1119,6 +1136,16 @@ public final class ContactsRepository: NSObject {
 
     /// Test seam: wait for every queued snapshot write and seed write or
     /// removal to land.
+    /// Tests: the launch reload's cached paint has painted or given up. Call
+    /// after `prefetchForLaunch()` with the reload started; this first lets the
+    /// reload take the proof (it does so before its first suspension).
+    func waitForLaunchPaintForTesting() async {
+        while listCacheState.launchPaint == nil, listCacheState.launchProvisional != nil {
+            await Task.yield()
+        }
+        await listCacheState.launchPaint?.value
+    }
+
     func waitForListCacheWritesForTesting() async {
         await listCacheState.saveTail?.value
         await withCheckedContinuation { continuation in

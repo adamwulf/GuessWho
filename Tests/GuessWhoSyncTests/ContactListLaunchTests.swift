@@ -84,12 +84,31 @@ struct ContactListLaunchTests {
             }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         #expect(!repository.isShowingProvisionalContacts)
         await repository.waitForListCacheWritesForTesting()
         return Launch(repository: repository, center: center, provisional: provisional,
                       provisionalNames: provisionalNames, final: repository.peopleSectionIDs)
+    }
+
+    /// `prefetchForLaunch()` and the launch reload, with the full fetch held
+    /// until the cached paint has painted or given up: the order a slow fetch
+    /// gives on a device. (The proof and the fetch run side by side, so without
+    /// the hold the in-memory fetch would usually win.) `between` runs after
+    /// the prefetch, before the reload.
+    func launchPaintingFirst(_ repository: ContactsRepository, _ store: InMemoryContactStore) async {
+        await launchPaintingFirst(repository, store, between: {})
+    }
+
+    func launchPaintingFirst(_ repository: ContactsRepository, _ store: InMemoryContactStore,
+                             between: () throws -> Void) async rethrows {
+        await store.holdFullFetches()
+        repository.prefetchForLaunch()
+        try between()
+        let reload = Task { await repository.reload() }
+        await repository.waitForLaunchPaintForTesting()
+        await store.releaseFullFetches()
+        await reload.value
     }
 
     /// Deliver a change set the way the watcher does and wait for the
@@ -164,8 +183,7 @@ struct ContactListLaunchTests {
             }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         #expect(checked)
         let id = repository.peopleSectionIDs.flatMap(\.1)[0]
         #expect(repository.listContact(id: id)?.emailAddresses.map(\.value) == ["ann@example.com"])
@@ -231,11 +249,11 @@ struct ContactListLaunchTests {
         let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
                                           queue: nil) { _ in painted = true }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        // A local sidecar write after the launch walk began spoils its result.
-        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
-                                       now: Date(timeIntervalSince1970: 3_000_000))
-        await repository.reload()
+        try await launchPaintingFirst(repository, world.store) {
+            // A local sidecar write after the launch walk began spoils its result.
+            try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                                           now: Date(timeIntervalSince1970: 3_000_000))
+        }
         #expect(!painted)
         #expect(repository.people.map(\.localID) == ["A", "C", "B"])
     }
@@ -251,6 +269,55 @@ struct ContactListLaunchTests {
         let second = await launch(world)
         #expect(second.provisionalNames == ["Ann Adams", "Cy Carter"])
         #expect(Self.flatten(try #require(second.provisional)) == Self.flatten(second.final))
+    }
+
+    @Test("The fetch never waits for the proof, and a proof that finishes after it paints nothing",
+          .timeLimit(.minutes(1)))
+    func proofThatFinishesLatePaintsNothing() async throws {
+        let world = await World()
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, sync: nil, notificationCenter: center,
+                                            listCache: world.cache)
+        var painted = false
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in painted = true }
+        defer { center.removeObserver(observer) }
+        await world.store.holdListSnapshotChanges()
+        repository.prefetchForLaunch()
+        // Returns while the proof is still held at its history read.
+        await repository.reload()
+        #expect(repository.hasCompletedInitialLoad)
+        #expect(repository.contacts.count == Self.people.count)
+        await world.store.releaseListSnapshotChanges()
+        await repository.waitForLaunchPaintForTesting()
+        await repository.waitForListCacheWritesForTesting()
+        #expect(!painted)
+        #expect(!repository.isShowingProvisionalContacts)
+        let third = await launch(world)
+        #expect(third.provisional != nil)
+    }
+
+    @Test("A late proof's wipe lands before this launch's snapshot save, not after it",
+          .timeLimit(.minutes(1)))
+    func lateProofWipeComesBeforeTheSave() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try await world.store.save(Self.person("D", "Dee", "Diaz"), author: "com.apple.Contacts")
+        await world.store.simulateDropEverything()
+        let repository = ContactsRepository(contacts: world.store, sync: nil, notificationCenter: NotificationCenter(),
+                                            listCache: world.cache)
+        await world.store.holdListSnapshotChanges()
+        repository.prefetchForLaunch()
+        await repository.reload()
+        // The fetch landed and asked for a save; the proof, released now,
+        // finds the history dropped and wipes. The save must come after.
+        await world.store.releaseListSnapshotChanges()
+        await repository.waitForListCacheWritesForTesting()
+        let head = try await world.store.fetchAllWithHistoryToken().historyToken
+        #expect(savedSnapshot(world)?.historyToken == head)
+        let next = await launch(world)
+        #expect(next.provisional != nil)
     }
 
     @Test("A sidecar change before the launch reload stops the launch walk; the reload walks again")
@@ -296,8 +363,7 @@ struct ContactListLaunchTests {
             }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         #expect(byName == 1)
         #expect(byEmail == 0)
         #expect(repository.peopleSectionIDs.flatMap(\.1).count == 1) // the email matches once loaded
@@ -357,8 +423,7 @@ struct ContactListLaunchTests {
             }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         let final = repository.organizationRowSectionIDs.flatMap { title, rows in rows.map { "\(title):\($0)" } }
         #expect(!provisional.isEmpty)
         #expect(provisional == final)
@@ -381,8 +446,7 @@ struct ContactListLaunchTests {
             }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         #expect(painted == ["Ann Adams", "Sales @ Acme", "Acme"])
         #expect(unasked == ["unavailable", "unavailable", "unavailable"])
         let final = Self.describe(repository.favoriteListItems(
@@ -609,8 +673,7 @@ struct ContactListLaunchTests {
             MainActor.assumeIsolated { served = repository.listThumbnailSeedNow(for: id) }
         }
         defer { center.removeObserver(observer) }
-        repository.prefetchForLaunch()
-        await repository.reload()
+        await launchPaintingFirst(repository, world.store)
         #expect(served == Data([1, 2, 3]))
 
         repository.removeListThumbnailSeed(for: id)

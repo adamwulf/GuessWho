@@ -14,7 +14,7 @@ and replaces the cached rows. Design, privacy review and measurements:
 | `ContactListSnapshotCodec` | Binary format: magic, schema version, length, SHA-256, strict bounds-checked payload. |
 | `ContactListCache` | The files: `contact-list.snapshot` and `thumbnails/` in the directory the app passes (`Application Support/GuessWhoDeviceCache/` in the app container). Backup-excluded; complete file protection on iOS; one lock around every operation. |
 | `ContactListLaunch.prepare` | Launch proof: full access, snapshot checks, fingerprints, `listSnapshotChanges(since:)` (own writes included), one batched re-read, replay. Wipes when the cache is wrong. |
-| `ContactsRepository` | `prefetchForLaunch()` starts the proof, the sidecar walk and then the fetch; the launch `reload()` paints the proved rows (`.contactsRepositoryProvisionalListDidChange`), fetches with `fetchAllForLaunch()`, and saves a new snapshot after a winning reload. |
+| `ContactsRepository` | `prefetchForLaunch()` starts the proof, the fetch and the sidecar walk together; the launch `reload()` paints the proved rows (`.contactsRepositoryProvisionalListDidChange`) beside its `fetchAllForLaunch()`, cancels that paint when the fetch returns, and saves a new snapshot after a winning reload. |
 | `ContactPhotoLoader` + `ContactThumbnailSeed` | Seed photos (≤128 px) shown until the live thumbnail answers. |
 
 ## Rules
@@ -32,6 +32,11 @@ and replaces the cached rows. Design, privacy review and measurements:
   fetch that produced them (`fetchAllWithHistoryToken()`); never pair rows with
   a later token (a watcher's cursor), because the history read excludes
   nothing the rows might lack.
+- **The proof never delays the fetch.** Its Contacts reads go through the
+  `listSnapshot…` protocol methods, which the adapter runs on their own queue
+  and store, and the reload fetches without waiting for it. Cached rows paint
+  only before the fetch returns; a late proof paints nothing. Cache writes
+  after the fetch wait for the proof (`saveTail` starts with it).
 - **Change the format → bump `ContactListSnapshot.currentSchemaVersion`.** An
   old file is wiped, never migrated; the launch's own fetch rebuilds it.
 - **Full access only.** Limited, denied, restricted or undetermined access

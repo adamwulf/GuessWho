@@ -92,8 +92,21 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         qos: .userInitiated
     )
 
+    /// The launch proof's reads (`listSnapshotChanges`, `listSnapshotSources`,
+    /// `listSnapshotContacts`) run on their own queue and store, BESIDE the
+    /// launch's full fetch on `workQueue`. Behind the fetch they would finish
+    /// too late to paint anything; ahead of it they would delay the real data.
+    /// A second `CNContactStore` on the same database keeps the two paths from
+    /// sharing one instance across queues.
+    private let launchProofStore: CNContactStore
+    private let launchProofQueue = DispatchQueue(
+        label: "guesswho.contacts-adapter.launch-proof",
+        qos: .userInitiated
+    )
+
     public init(store: CNContactStore = CNContactStore()) {
         self.store = store
+        self.launchProofStore = CNContactStore()
         self.fetchAllWork = { store, keys in
             try Self.enumerateAllContacts(store: store, keys: keys)
         }
@@ -108,6 +121,7 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         historyTokenRead: @escaping HistoryTokenRead = { _ in nil }
     ) {
         self.store = store
+        self.launchProofStore = CNContactStore()
         self.fetchAllWork = fetchAllWork
         self.historyTokenRead = historyTokenRead
     }
@@ -477,9 +491,17 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// One unified query per `maximumBatchSize` records instead of one per
     /// record (see "Batched reads" in `ContactStoreProtocol`).
     public func fetch(localIDs: [String]) async throws -> [String: Contact] {
+        try await batchedFetch(localIDs: localIDs, onLaunchProofQueue: false)
+    }
+
+    public func listSnapshotContacts(localIDs: [String]) async throws -> [String: Contact] {
+        try await batchedFetch(localIDs: localIDs, onLaunchProofQueue: true)
+    }
+
+    private func batchedFetch(localIDs: [String], onLaunchProofQueue: Bool) async throws -> [String: Contact] {
         var found: [String: Contact] = [:]
         for chunk in Self.batches(of: localIDs) {
-            let contacts = try await runOnWorkQueue { store in
+            let contacts = try await run(onLaunchProofQueue: onLaunchProofQueue) { store in
                 try Self.withSignpost("contacts_batch_fetch") {
                     let predicate = CNContact.predicateForContacts(withIdentifiers: chunk)
                     return try store.unifiedContacts(matching: predicate, keysToFetch: Self.keys)
@@ -498,7 +520,15 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         for localID in Self.batches(of: localIDs).joined() where found[localID] == nil {
             Self.fetchLog.notice("batched contact read missed a record; reading it alone",
                                  metadata: ["localID": .string(localID)])
-            if let contact = try await fetch(localID: localID) {
+            let contact = try await run(onLaunchProofQueue: onLaunchProofQueue) { store in
+                do {
+                    let cnContact = try store.unifiedContact(withIdentifier: localID, keysToFetch: Self.keys)
+                    return Optional(Self.toContact(cnContact))
+                } catch let error as CNError where error.code == .recordDoesNotExist {
+                    return nil
+                }
+            }
+            if let contact {
                 found[localID] = contact
             }
         }
@@ -555,6 +585,12 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
 
     public func fetchSources() async throws -> [ContactSource] {
         try await runOnWorkQueue { store in
+            try store.containers(matching: nil).map(Self.toContactSource)
+        }
+    }
+
+    public func listSnapshotSources() async throws -> [ContactSource] {
+        try await run(onLaunchProofQueue: true) { store in
             try store.containers(matching: nil).map(Self.toContactSource)
         }
     }
@@ -782,7 +818,7 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// included: the repository applied them after that snapshot was taken,
     /// so the snapshot does not reflect them.
     public func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
-        try await runOnWorkQueue { store in
+        try await run(onLaunchProofQueue: true) { store in
             try Self.historyChanges(store: store, since: token, excludingOwnWrites: false)
         }
     }
@@ -1092,9 +1128,19 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     private func runOnWorkQueue<T>(
         _ work: @escaping @Sendable (CNContactStore) throws -> sending T
     ) async throws -> sending T {
-        let store = self.store
+        try await run(onLaunchProofQueue: false, work)
+    }
+
+    /// `runOnWorkQueue`, or for the launch proof's reads, the same on
+    /// `launchProofQueue` with `launchProofStore`.
+    private func run<T>(
+        onLaunchProofQueue: Bool,
+        _ work: @escaping @Sendable (CNContactStore) throws -> sending T
+    ) async throws -> sending T {
+        let store = onLaunchProofQueue ? self.launchProofStore : self.store
+        let queue = onLaunchProofQueue ? launchProofQueue : workQueue
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
-            workQueue.async {
+            queue.async {
                 do {
                     let value = try work(store)
                     continuation.resume(returning: value)

@@ -74,7 +74,11 @@ final class ContactListCacheState {
     var launchWalk: ContactsRepository.EarlyProjectionWalk?
     /// The rows on screen before the first full fetch lands; nil after.
     var provisional: ProvisionalContactList?
-    /// The last snapshot write, so writes land in order.
+    /// The launch reload's cached paint, running beside its fetch; the
+    /// fetch's return cancels it. Kept for `waitForLaunchPaintForTesting()`.
+    var launchPaint: Task<Void, Never>?
+    /// The last snapshot write (first, the launch proof), so writes land in
+    /// order.
     var saveTail: Task<Void, Never>?
 }
 
@@ -151,7 +155,7 @@ enum ContactListLaunch {
             return finish("icloud-account-changed", wipe: true)
         }
         do {
-            let sources = try await store.fetchSources()
+            let sources = try await store.listSnapshotSources()
             guard snapshot.accountsFingerprint == ContactListCache.accountsFingerprint(sources) else {
                 return finish("contacts-accounts-changed", wipe: true)
             }
@@ -199,7 +203,7 @@ enum ContactListLaunch {
         var fetched: [String: Contact] = [:]
         if !updatedIDs.isEmpty {
             do {
-                fetched = try await store.fetch(localIDs: updatedIDs)
+                fetched = try await store.listSnapshotContacts(localIDs: updatedIDs)
             } catch {
                 metadata.merge(error.logMetadata()) { _, new in new }
                 return finish("refetch-failed")
