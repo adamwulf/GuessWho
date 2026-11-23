@@ -134,13 +134,19 @@ final class ContactPhotoLoader {
         case failed
     }
 
-    /// - Parameter savesLaunchSeed: the People list passes true: a live
-    ///   thumbnail is then kept as the row's seed for the next launch's cached
-    ///   paint, and a confirmed "no photo" removes it.
+    /// - Parameter savesLaunchSeed: the lists the launch cache paints
+    ///   (Favorites, People, Organizations, the Mac sidebar) pass true: the
+    ///   live thumbnail is then kept as the row's seed for the next launch's
+    ///   cached paint, and a confirmed "no photo" removes it. Honored whoever
+    ///   started the load (`seedSaveRequests`), and once per contact per cache
+    ///   generation when the photo is already in memory.
     func image(for id: ContactID, kind: ContactPhotoKind, savesLaunchSeed: Bool = false) async -> UIImage? {
         let key = CacheKey(id: id, kind: kind)
         let boxed = CacheKeyBox(key)
+        let wantsSeed = savesLaunchSeed && kind == .thumbnail
         if let cached = cache.object(forKey: boxed) {
+            // Loaded earlier by a caller that didn't ask for a seed.
+            if wantsSeed { settleLaunchSeed(cached as? UIImage, for: id) }
             // NSNull is a cached "no photo" — don't hit the store again.
             return cached as? UIImage
         }
@@ -151,6 +157,8 @@ final class ContactPhotoLoader {
             return seedThumbnail(for: id)
         }
         if let task = inFlight[key] {
+            // The load's starter settles the seed when it finishes.
+            if wantsSeed { seedSaveRequests.insert(id) }
             if case .loaded(let image) = await task.value { return image }
             return nil
         }
@@ -178,20 +186,21 @@ final class ContactPhotoLoader {
         // removeAll(), which bumps the generation — so this guard is a second
         // line of defense against caching a torn-down load.
         guard cacheGeneration == generation else { return nil }
+        let seedRequested = kind == .thumbnail && (seedSaveRequests.remove(id) != nil || savesLaunchSeed)
         switch outcome {
         case .loaded(let image):
             cache.setObject(image, forKey: boxed)
             if dropsStoredImagesForTesting { cache.removeObject(forKey: boxed) }
             if kind == .thumbnail {
                 seedImages[id] = nil
-                if savesLaunchSeed { saveLaunchSeed(image, for: id) }
+                if seedRequested { settleLaunchSeed(image, for: id) }
             }
             return image
         case .noPhoto:
             cache.setObject(NSNull(), forKey: boxed)
             if kind == .thumbnail {
                 seedImages[id] = nil
-                if savesLaunchSeed { repository.removeListThumbnailSeed(for: id) }
+                if seedRequested { settleLaunchSeed(nil, for: id) }
             }
             return nil
         case .failed:
@@ -200,9 +209,21 @@ final class ContactPhotoLoader {
         }
     }
 
-    /// Render `image` as a seed off the main thread and hand it to the
-    /// repository, which writes it only when the bytes changed.
-    private func saveLaunchSeed(_ image: UIImage, for id: ContactID) {
+    /// Asked to save a seed by a caller that joined a load another caller
+    /// started; the starter settles it when the load finishes.
+    private var seedSaveRequests: Set<ContactID> = []
+    /// Contacts whose seed this cache generation already saved or removed.
+    private var settledSeeds: Set<ContactID> = []
+
+    /// Save `image` as `id`'s seed (re-rendered off the main thread; the
+    /// repository writes it only when the bytes changed), or remove the seed
+    /// when there is no photo. Once per contact per cache generation.
+    private func settleLaunchSeed(_ image: UIImage?, for id: ContactID) {
+        guard settledSeeds.insert(id).inserted else { return }
+        guard let image else {
+            repository.removeListThumbnailSeed(for: id)
+            return
+        }
         let repository = self.repository
         Task {
             let encoded = await Task.detached(priority: .utility) {
@@ -226,6 +247,9 @@ final class ContactPhotoLoader {
             task.cancel()
         }
         inFlight.removeAll()
+        // A photo may have changed: settle seeds again from the next answers.
+        seedSaveRequests.removeAll()
+        settledSeeds.removeAll()
         // The first data change after the full fetch is the reload that
         // replaced the cached list: seeds stay up while each row's live photo
         // loads. Any later change may have changed a photo, so seeds go.
