@@ -535,12 +535,19 @@ actor BatchCountingContactStore: ContactStoreProtocol {
     }
 
     private(set) var fetchAllCalls = 0
+    private var fetchAllTarget: (@Sendable () async throws -> [Contact])?
     func setAuthorizationStatus(_ status: StoreAuthorizationStatus) async {
         await inner.setAuthorizationStatus(status)
     }
 
+    /// Send `fetchAll()` somewhere else, e.g. a real adapter's single-flight.
+    func forwardFetchAll(to target: @escaping @Sendable () async throws -> [Contact]) {
+        fetchAllTarget = target
+    }
+
     func fetchAll() async throws -> [Contact] {
         fetchAllCalls += 1
+        if let fetchAllTarget { return try await fetchAllTarget() }
         return try await inner.fetchAll()
     }
     func save(_ contact: Contact) async throws { try await inner.save(contact) }
