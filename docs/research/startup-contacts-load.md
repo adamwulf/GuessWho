@@ -313,8 +313,8 @@ the Events list) answers the same questions without any benchmark flag:
     that walk too, so this costs nothing extra.
   After `stopped`, `superseded`, or `dropped` the newer refresh provides the
   projection.
-  On iCloud, either is expected when the file watcher's launch-time pass lands
-  during the fetch. If `stopped` plus `superseded` turn out to be the usual
+  On iCloud, `stopped` or `superseded` is expected when the file watcher's
+  launch-time pass lands during the fetch, and `dropped` when it lands after. If `stopped` plus `superseded` turn out to be the usual
   result on a device, the overlap costs that device up to one background walk
   per launch and saves it nothing, which would argue for not starting the
   walk early there.
