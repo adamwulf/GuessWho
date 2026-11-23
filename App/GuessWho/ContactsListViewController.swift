@@ -552,9 +552,6 @@ final class ContactsListViewController: UIViewController {
                 StartupBenchmark.measurePhotos(
                     visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
             }
-            if StartupBenchmark.isFetchExperimentRun {
-                StartupBenchmark.runFetchExperiments()
-            }
             #endif
         }
     }

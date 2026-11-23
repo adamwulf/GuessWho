@@ -399,6 +399,33 @@ enum StartupBenchmark {
                     "maxBytes": bytes.max() ?? 0,
                 ])
             }
+            if isFetchExperimentRun {
+                await runFetchExperiments()
+            }
+            finish("complete")
+        }
+    }
+
+    /// Ends a `--startup-bench` run so each run is one blocking
+    /// `simctl launch --console-pty`. A second of grace lets the log
+    /// destinations drain first.
+    @MainActor
+    static func finish(_ outcome: String) {
+        log.notice("bench run finished", ["outcome": outcome])
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            exit(0)
+        }
+    }
+
+    /// Ends a run that never reached the People list (a launch failure, a
+    /// permission prompt), so a scripted run can't hang.
+    @MainActor
+    static func armTimeout() {
+        guard isStartupBenchRun else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(isFetchExperimentRun ? 120 : 45))
+            finish("timeout")
         }
     }
 
@@ -413,9 +440,9 @@ enum StartupBenchmark {
     /// every key the app fetches, every key but the note, and every key read in
     /// parallel slices. Read-only; each variant runs three times and logs its
     /// median. Runs after the launch work so it doesn't disturb it.
-    static func runFetchExperiments() {
-        Task.detached(priority: .userInitiated) {
-            try? await Task.sleep(for: .seconds(4))
+    static func runFetchExperiments() async {
+        await Task.detached(priority: .userInitiated) {
+            try? await Task.sleep(for: .seconds(2))
             let store = CNContactStore()
             // A copy of `CNContactStoreAdapter.keys` (package-internal).
             let fullKeys: [CNKeyDescriptor] = [
@@ -461,13 +488,61 @@ enum StartupBenchmark {
                 }
                 return total
             }
+            // Photo paths: ten contacts that have photos, read one at a time
+            // (what each list row does today) and as one batch.
+            let photoIDs: [String] = {
+                var ids: [String] = []
+                let request = CNContactFetchRequest(keysToFetch: [
+                    CNContactIdentifierKey as CNKeyDescriptor, CNContactImageDataAvailableKey as CNKeyDescriptor,
+                ])
+                try? store.enumerateContacts(with: request) { contact, stop in
+                    if contact.imageDataAvailable { ids.append(contact.identifier) }
+                    if ids.count == 100 { stop.pointee = true }
+                }
+                return ids
+            }()
+            let ten = Array(photoIDs.prefix(10))
+            func single(_ keys: [CNKeyDescriptor]) -> Int {
+                ten.reduce(0) { count, id in
+                    count + ((try? store.unifiedContact(withIdentifier: id, keysToFetch: keys)) == nil ? 0 : 1)
+                }
+            }
+            func batch(_ ids: [String], _ keys: [CNKeyDescriptor]) -> Int {
+                let predicate = CNContact.predicateForContacts(withIdentifiers: ids)
+                return (try? store.unifiedContacts(matching: predicate, keysToFetch: keys).count) ?? 0
+            }
+            let identifierKey = [CNContactIdentifierKey as CNKeyDescriptor]
+            let thumbnailKey = [CNContactThumbnailImageDataKey as CNKeyDescriptor]
+            let imageKey = [CNContactImageDataKey as CNKeyDescriptor]
+            func singleNotUnified(_ keys: [CNKeyDescriptor]) -> Int {
+                ten.reduce(0) { count, id in
+                    let request = CNContactFetchRequest(keysToFetch: keys)
+                    request.predicate = CNContact.predicateForContacts(withIdentifiers: [id])
+                    request.unifyResults = false
+                    var found = 0
+                    try? store.enumerateContacts(with: request) { _, _ in found += 1 }
+                    return count + found
+                }
+            }
             let variants: [(String, () -> Int)] = [
+                ("containersQuery", { (try? store.containers(matching: nil).count) ?? 0 }),
+                ("groupsQuery", { (try? store.groups(matching: nil).count) ?? 0 }),
+                ("photo10SingleThumbnailNotUnified", { singleNotUnified(thumbnailKey) }),
                 ("identifiersOnly", { identifiers().count }),
                 ("listKeys", { enumerate(listKeys) }),
                 ("allKeys", { enumerate(fullKeys) }),
                 ("allKeysButNote", { enumerate(withoutNote) }),
                 ("allKeysParallel4", { parallel(fullKeys, slices: 4) }),
                 ("allKeysParallel8", { parallel(fullKeys, slices: 8) }),
+                ("photo10SingleIdentifierKey", { single(identifierKey) }),
+                ("photo10SingleThumbnail", { single(thumbnailKey) }),
+                ("photo10SingleImage", { single(imageKey) }),
+                ("photo10SingleAllKeys", { single(fullKeys) }),
+                ("photo10BatchThumbnail", { batch(ten, thumbnailKey) }),
+                ("photo100BatchThumbnail", { batch(photoIDs, thumbnailKey) }),
+                ("photo10BatchImage", { batch(ten, imageKey) }),
+                ("allThumbnailsEager", { enumerate(thumbnailKey) }),
+                ("allImagesEager", { enumerate(imageKey) }),
             ]
             for (name, run) in variants {
                 var times: [Double] = []
@@ -484,7 +559,7 @@ enum StartupBenchmark {
                     "minMs": String(format: "%.1f", times.min() ?? 0),
                 ])
             }
-        }
+        }.value
     }
 
     nonisolated private static func median(_ values: [Double]) -> Double {

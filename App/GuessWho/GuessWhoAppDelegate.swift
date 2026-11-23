@@ -204,6 +204,7 @@ final class GuessWhoAppDelegate: UIResponder, UIApplicationDelegate {
             }
             return true
         }
+        StartupBenchmark.armTimeout()
         #endif
 
         // Restore the persisted global contact-list sort order BEFORE the
