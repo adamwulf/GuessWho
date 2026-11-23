@@ -684,8 +684,9 @@ public final class ContactsRepository: NSObject {
     final class ReloadWalkReport {
         /// `used`; `rewalked` (a local write or a failed walk meant walking
         /// again); `stopped` (a newer refresh made the projection moot while
-        /// the early walk was still reading, so it stopped); `superseded` (the
-        /// same, but the early walk had already finished, so its read was
+        /// the early walk was still running, so it was cut short; whatever it
+        /// had read, possibly every file, was wasted); `superseded` (the same,
+        /// but the early walk had already finished, so its whole read was
         /// wasted); or `none` (no sidecar storage). After `stopped` or
         /// `superseded` the newer refresh provides the projection.
         var earlyWalk: String
@@ -739,15 +740,25 @@ public final class ContactsRepository: NSObject {
         let log = Self.reloadLog
         let walk = EarlyProjectionWalk(
             task: Task {
-                defer { stop.markFinished() }
-                do {
-                    return try await sync.contactReloadProjection(shouldStop: { stop.isStopped })
-                } catch is CorpusWalkStopped {
-                    return nil
-                } catch {
-                    // The reload walks again; this only records why.
-                    log.notice("early contacts projection walk failed", metadata: error.logMetadata())
-                    return nil
+                // The walk runs on a global queue, off the main actor, and
+                // marks itself finished on that thread the moment it ends, so
+                // a stop requested after that reports the read as wasted even
+                // while the main actor is still busy.
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let projection: GuessWhoSync.ContactReloadProjection?
+                        do {
+                            projection = try sync.contactReloadProjection(shouldStop: { stop.isStopped })
+                        } catch is CorpusWalkStopped {
+                            projection = nil
+                        } catch {
+                            // The reload walks again; this only records why.
+                            log.notice("early contacts projection walk failed", metadata: error.logMetadata())
+                            projection = nil
+                        }
+                        stop.markFinished()
+                        continuation.resume(returning: projection)
+                    }
                 }
             },
             startedAtWriteGeneration: writeGeneration,
@@ -908,6 +919,9 @@ public final class ContactsRepository: NSObject {
         report?.walkMilliseconds = ReloadPhaseClock.milliseconds(
             from: walkStartedAt, to: DispatchTime.now().uptimeNanoseconds)
         guard generation == refreshGeneration else {
+            // A refresh landed while this pass waited for the early walk: the
+            // walk finished, but its projection is dropped below.
+            if report?.earlyWalk == "used" { report?.earlyWalk = "superseded" }
             // Before B2-5, group identities refreshed before the projection
             // scans and therefore still ran when a notification arrived during
             // a scan. Preserve that concurrency behavior for the contact

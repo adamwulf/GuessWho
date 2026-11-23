@@ -472,6 +472,50 @@ struct StartupLoadBatchingTests {
         #expect(repository.earlyWalkUseCount == 0)
     }
 
+    @Test
+    func aStopReportsWhetherTheWalkWasStillRunning() {
+        let running = CorpusWalkStop()
+        #expect(running.stop())
+        #expect(running.isStopped)
+
+        let finished = CorpusWalkStop()
+        finished.markFinished()
+        #expect(!finished.stop())
+        #expect(finished.isStopped)
+    }
+
+    @Test
+    func aSidecarChangeAfterTheEarlyWalkFinishedReportsItsReadAsWasted() async throws {
+        let inner = InMemoryContactStore(contacts: [
+            reconciled(localID: "amy", uuid: "eeeeeeee-0000-0000-0000-000000000001", given: "Amy"),
+        ])
+        let store = GatedFetchAllContactStore(inner)
+        let sync = GuessWhoSync(
+            contacts: inner, events: InMemoryEventStore(), sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: store, sync: sync, notificationCenter: center)
+
+        await store.arm()
+        let reload = Task { @MainActor in await repository.reload() }
+        await store.waitUntilEntered()
+        let walk = try #require(repository.pendingEarlyWalk)
+        // The walk finishes while Contacts is still answering.
+        #expect(await walk.task.value != nil)
+
+        center.post(
+            name: .guessWhoSidecarsDidChange,
+            object: nil,
+            userInfo: [GuessWhoSidecarsDidChangeKey.changeSet:
+                SidecarChangeSet(changedKeys: [SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001")])]
+        )
+        await waitUntil { walk.stop.isStopped }
+        #expect(walk.report.earlyWalk == "superseded")
+
+        await store.openGate()
+        #expect(await reload.value == .published(itemCount: 1))
+        #expect(repository.earlyWalkUseCount == 0)
+    }
+
     // MARK: - Launch prefetch
 
     @Test

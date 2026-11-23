@@ -184,10 +184,10 @@ stop in `FileSystemSidecarStoreTests.swift`.
    (`CorpusWalkStop`), because nothing will use its result. One cost remains:
    on iCloud storage the file watcher's launch-time full refresh can land
    during the fetch (the benchmark used a local root, which has no watcher).
-   The old code then skipped the reload's walk. Now, if the early walk had
-   already finished by then, its read is discarded and that launch reads the
-   sidecar corpus once more than before, off the main thread and off the
-   critical path. The breadcrumb tells the cases apart (§7).
+   The old code then skipped the reload's walk. Now whatever the early walk
+   had read by then is discarded: up to one extra read of the sidecar corpus
+   for that launch, off the main thread and off the critical path. The
+   breadcrumb tells the cases apart (§7).
 4. **Sort keys computed once per contact** for list sorts, with the same
    comparator, so the order is unchanged (People snapshot build 46.4 → 32.1 ms
    warm, median `list: first rows buildMs` in the committed tables, on every
@@ -256,9 +256,11 @@ thread. The fetch is 83% of it.
    Small next to the fetch.
 4. **The early walk on iCloud storage is unmeasured.** The simulator had no
    iCloud account (by design), so the file watcher never ran. On a device
-   where the watcher's launch pass usually lands after the early walk
-   finished, the overlap adds one background corpus walk per launch (§4,
-   item 3); the `earlyWalk` breadcrumb shows how often (§7).
+   where the watcher's launch pass usually lands after the early walk started
+   but before the fetch ended, the overlap adds up to one background corpus
+   read per launch (§4, item 3). A pass that lands after the fetch costs
+   nothing extra (the old code dropped its walk then too). The `earlyWalk`
+   breadcrumb shows how often each happens (§7).
 
 Measured and rejected: list-keys-first two-phase fetch (saves ~60 ms, makes
 cached contacts partial), parallel identifier slices (slower), non-unified
@@ -301,15 +303,18 @@ the Events list) answers the same questions without any benchmark flag:
     forced a second walk; a failed walk also logs `early contacts projection
     walk failed`.
   - `stopped`: a newer refresh made the reload's projection moot while the
-    walk was still reading, so it stopped; nothing was wasted.
-  - `superseded`: the same, but the walk had already finished, so its read
-    was wasted: that launch read the corpus once more than before this change
-    (off the main thread).
+    walk was still running, so it was cut short; whatever it had read
+    (possibly every file) was wasted.
+  - `superseded`: the same, but the walk had already finished (or finished
+    while the reload waited for it), so its whole read was wasted: that
+    launch read the corpus once more than before this change (off the main
+    thread).
   After `stopped` or `superseded` the newer refresh provides the projection.
   On iCloud, either is expected when the file watcher's launch-time pass lands
-  during the fetch. If `superseded` turns out to be the usual result on a
-  device, the overlap costs that device one background walk per launch and
-  saves it nothing, which would argue for not starting the walk early there.
+  during the fetch. If `stopped` plus `superseded` turn out to be the usual
+  result on a device, the overlap costs that device up to one background walk
+  per launch and saves it nothing, which would argue for not starting the
+  walk early there.
   `projectionWalkMs` (logged when the reload walked or used its early walk)
   is the time after the fetch until the projection was ready, so with `used`
   it is only the wait for an early walk still running when the fetch ended.
