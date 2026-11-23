@@ -516,6 +516,48 @@ struct StartupLoadBatchingTests {
         #expect(repository.earlyWalkUseCount == 0)
     }
 
+    @Test
+    func aSidecarChangeAfterTheFetchReportsTheUsedWalkAsDropped() async throws {
+        let inner = InMemoryContactStore(contacts: [
+            reconciled(localID: "amy", uuid: "eeeeeeee-0000-0000-0000-000000000001", given: "Amy"),
+        ])
+        let sidecars = BlockingListingSidecarStore()
+        let sync = GuessWhoSync(contacts: inner, events: InMemoryEventStore(), sidecars: sidecars, deviceID: "device-test")
+        try sync.stampContactTimestamp(
+            .viewed, at: SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001"), now: Date())
+        let store = GatedFetchAllContactStore(inner)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: store, sync: sync, notificationCenter: center)
+
+        // The early walk is held in its listing; then the fetch finishes, so
+        // the reload consumes the walk and waits for it.
+        sidecars.blockNextListing()
+        await store.arm()
+        let reload = Task { @MainActor in await repository.reload() }
+        await store.waitUntilEntered()
+        let walk = try #require(repository.pendingEarlyWalk)
+        #expect(sidecars.waitUntilListingBlocked())
+        await store.openGate()
+        await waitUntil { repository.pendingEarlyWalk == nil }
+        #expect(repository.pendingEarlyWalk == nil)
+
+        // A change lands after the fetch, then the walk finishes.
+        center.post(
+            name: .guessWhoSidecarsDidChange,
+            object: nil,
+            userInfo: [GuessWhoSidecarsDidChangeKey.changeSet:
+                SidecarChangeSet(changedKeys: [SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001")])]
+        )
+        // The post's hop to the main actor is queued ahead of these yields.
+        for _ in 0..<5 { await Task.yield() }
+        #expect(!walk.stop.isStopped)
+        sidecars.releaseListing()
+
+        #expect(await reload.value == .published(itemCount: 1))
+        #expect(repository.earlyWalkUseCount == 1)
+        #expect(walk.report.earlyWalk == "dropped")
+    }
+
     // MARK: - Launch prefetch
 
     @Test

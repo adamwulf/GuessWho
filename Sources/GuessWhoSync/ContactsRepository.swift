@@ -683,12 +683,15 @@ public final class ContactsRepository: NSObject {
     /// that reload, so a concurrent refresh can't overwrite it.
     final class ReloadWalkReport {
         /// `used`; `rewalked` (a local write or a failed walk meant walking
-        /// again); `stopped` (a newer refresh made the projection moot while
-        /// the early walk was still running, so it was cut short; whatever it
-        /// had read, possibly every file, was wasted); `superseded` (the same,
-        /// but the early walk had already finished, so its whole read was
-        /// wasted); or `none` (no sidecar storage). After `stopped` or
-        /// `superseded` the newer refresh provides the projection.
+        /// again); `stopped` (a newer refresh made the projection moot during
+        /// the fetch while the early walk was still running, so it was cut
+        /// short; whatever it had read, possibly every file, was wasted);
+        /// `superseded` (the same, but the early walk had already finished, so
+        /// its whole read was wasted); `dropped` (the walk was used, but a
+        /// refresh that landed after the fetch dropped its projection; the old
+        /// code dropped its own walk then too, so this costs nothing extra);
+        /// or `none` (no sidecar storage). After `stopped`, `superseded`, or
+        /// `dropped` the newer refresh provides the projection.
         var earlyWalk: String
         /// Milliseconds from the end of the fetch until the projection was
         /// ready; nil when this reload didn't walk.
@@ -919,9 +922,10 @@ public final class ContactsRepository: NSObject {
         report?.walkMilliseconds = ReloadPhaseClock.milliseconds(
             from: walkStartedAt, to: DispatchTime.now().uptimeNanoseconds)
         guard generation == refreshGeneration else {
-            // A refresh landed while this pass waited for the early walk: the
-            // walk finished, but its projection is dropped below.
-            if report?.earlyWalk == "used" { report?.earlyWalk = "superseded" }
+            // A refresh landed after the fetch, while this pass waited for the
+            // early walk; its projection is dropped below. The old code walked
+            // after the fetch and dropped that walk too, so no extra cost.
+            if report?.earlyWalk == "used" { report?.earlyWalk = "dropped" }
             // Before B2-5, group identities refreshed before the projection
             // scans and therefore still ran when a notification arrived during
             // a scan. Preserve that concurrency behavior for the contact
@@ -954,7 +958,11 @@ public final class ContactsRepository: NSObject {
             } else {
                 await refreshAllGroupIdentities()
             }
-            guard generation == refreshGeneration else { return projection }
+            guard generation == refreshGeneration else {
+                // Same as the guard above: dropped after the fetch, no extra cost.
+                if report?.earlyWalk == "used" { report?.earlyWalk = "dropped" }
+                return projection
+            }
         case .resolveAll:
             await refreshAllGroupIdentities(
                 groupKeys: projection?.groupKeys, refreshFingerprints: false)

@@ -305,11 +305,14 @@ the Events list) answers the same questions without any benchmark flag:
   - `stopped`: a newer refresh made the reload's projection moot while the
     walk was still running, so it was cut short; whatever it had read
     (possibly every file) was wasted.
-  - `superseded`: the same, but the walk had already finished (or finished
-    while the reload waited for it), so its whole read was wasted: that
-    launch read the corpus once more than before this change (off the main
-    thread).
-  After `stopped` or `superseded` the newer refresh provides the projection.
+  - `superseded`: the same, but the walk had already finished, so its whole
+    read was wasted: that launch read the corpus once more than before this
+    change (off the main thread).
+  - `dropped`: the walk was used, but a refresh that landed after the fetch
+    dropped its projection. The old code walked after the fetch and dropped
+    that walk too, so this costs nothing extra.
+  After `stopped`, `superseded`, or `dropped` the newer refresh provides the
+  projection.
   On iCloud, either is expected when the file watcher's launch-time pass lands
   during the fetch. If `stopped` plus `superseded` turn out to be the usual
   result on a device, the overlap costs that device up to one background walk
