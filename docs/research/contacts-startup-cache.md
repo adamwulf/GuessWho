@@ -144,8 +144,9 @@ the prefetch's result when that flight already finished alone with no store
 change signalled since it began (the benchmark's cold launches showed the scene
 setup outlasting the whole fetch, and the reload then fetched a second time).
 The paint publishes the proved rows only if it gets there first: the fetch's
-return cancels it, a finished launch prefetch (whose result the reload takes at
-once) skips it, so cached rows never appear once the real ones exist, and a
+return cancels it, a finished launch prefetch skips it (the reload takes that
+result at once, or after a store change fetches again with no cached rows, as
+an uncached launch does), so cached rows never appear once the real ones exist, and a
 proof that finishes after the fetch paints nothing. When the fetch returns, the
 reload drops the provisional rows before it sets `contacts`, so a list that
 re-renders before the reload publishes (after its sidecar walk) reads the real

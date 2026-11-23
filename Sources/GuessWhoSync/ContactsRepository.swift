@@ -926,8 +926,10 @@ public final class ContactsRepository: NSObject {
             guard await store.contactsAuthorizationStatus() == .authorized else { return }
             do {
                 _ = try await store.fetchAllWithHistoryToken()
-                // The launch reload takes this result as soon as it asks, so a
-                // cached paint after this point would only delay it.
+                // The launch reload normally takes this result as soon as it
+                // asks (`fetchAllForLaunch()`), so a cached paint after this
+                // point would only delay it. After a store change it fetches
+                // again instead, with no cached paint, as an uncached launch.
                 await self?.noteLaunchFetchLanded()
             } catch {
                 // The reload's own fetch reports and records the failure.
@@ -968,8 +970,8 @@ public final class ContactsRepository: NSObject {
         contactGeneration: Int
     ) async {
         let proof = await launch.value
-        // Too late: the fetch returned first (or the launch prefetch's fetch
-        // already landed, which the reload takes at once). Its snapshot save
+        // Too late: the fetch returned first, or the launch prefetch's fetch
+        // already landed (see `noteLaunchFetchLanded()`). Its snapshot save
         // sets the seed permission instead.
         guard !Task.isCancelled, !listCacheState.launchFetchLanded else { return }
         listCacheState.seedWritesAllowed = proof.accessIsFull

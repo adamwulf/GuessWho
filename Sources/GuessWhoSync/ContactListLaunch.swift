@@ -77,8 +77,9 @@ final class ContactListCacheState {
     /// The launch reload's cached paint, running beside its fetch; the
     /// fetch's return cancels it. Kept for `waitForLaunchPaintForTesting()`.
     var launchPaint: Task<Void, Never>?
-    /// The launch prefetch's fetch finished: the reload takes its result at
-    /// once, so the cached rows are no longer worth painting.
+    /// The launch prefetch's fetch finished: the reload normally takes its
+    /// result at once (unless a store change since makes it fetch again), so
+    /// the cached rows are no longer worth painting either way.
     var launchFetchLanded = false
     /// The last snapshot write (first, the launch proof), so writes land in
     /// order.
