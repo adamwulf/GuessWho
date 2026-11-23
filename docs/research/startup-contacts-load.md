@@ -177,7 +177,12 @@ All behavior-preserving; each has tests in
    alongside the Contacts fetch. The engine counts its own sidecar writes
    (`localWriteGeneration`); if any landed while the walk ran, the reload walks
    again exactly as before, so a stamp or link written during the fetch is
-   never hidden. Remote changes still supersede through `refreshGeneration`.
+   never hidden. Remote changes still supersede through `refreshGeneration`,
+   and advancing it now also stops the early walk before it reads more files
+   (`CorpusWalkStop`), because nothing will use its result. On iCloud storage
+   the file watcher's launch-time full refresh often lands during the fetch
+   (the benchmark used a local root, which has no watcher); there the old code
+   skipped the reload's walk, and the stop keeps the overlap from adding one.
 4. **Sort keys computed once per contact** for list sorts, with the same
    comparator, so the order is unchanged (People snapshot build 46.6 → 31.9 ms
    warm, on every reload post — including the one each contact open causes).
@@ -269,16 +274,22 @@ The milestones and breadcrumbs are in every build, so a real launch's log
 the Events list) answers the same questions without any benchmark flag:
 
 - `startup milestone` lines: `contacts_list_first_populated_frame` minus
-  `app_delegate_init` is the app-attributable time to the first rows, when the
-  app opens on People. The list milestones fire the first time the People list
-  shows rows, so after opening on another tab they mark when People was first
-  visited instead; `contacts_reload_finished` is the tab-independent one.
+  `app_delegate_init` is the app-attributable time to the first rows, but only
+  when its `openedBeforeContactsLoaded=true`. The list milestones fire the
+  first time the People list shows rows, so when the app opens on another tab
+  (state restoration, or the iPhone's Favorites default) they mark when People
+  was first visited instead, and say `false`. `contacts_reload_finished` is
+  the tab-independent one.
 - `full contact fetch started` then `joined callers=2`: the prefetch worked.
   Two `started` lines in one launch would mean the reload missed it.
-- `contacts reload phases`: `sidecarProjectionMs` should be ~0 (walk
-  overlapped); a larger value with `projectionWalkMs` means a local write
-  forced the second walk, which is expected only when something wrote during
-  launch.
+- `contacts reload phases`: `earlyWalk` says what happened to the walk
+  started with the fetch. `used` is the normal case. `rewalked` means a local
+  sidecar write (or a failed walk) during the fetch forced a second walk.
+  `superseded` means a newer refresh (on iCloud, usually the file watcher's
+  launch-time pass) made the reload's projection moot, so the walk was stopped
+  and that refresh provides it. `projectionWalkMs` is the time after the fetch
+  until the projection was ready, so with `used` it is only the wait for an
+  early walk still running when the fetch ended.
 - `batched thumbnail read missed a record; reading it alone`: a batch didn't
   return an identifier it was asked for. Rare is fine (a contact deleted
   mid-scroll); frequent would mean unified identifiers don't round-trip on

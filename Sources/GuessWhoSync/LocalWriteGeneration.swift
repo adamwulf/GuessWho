@@ -19,3 +19,26 @@ final class LocalWriteGeneration: @unchecked Sendable {
         return value
     }
 }
+
+/// Tells a corpus walk running on another thread to stop: the contacts
+/// reload sets it when a newer refresh supersedes the walk it started early,
+/// so the walk reads no more files for a result nobody will use.
+final class CorpusWalkStop: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+}
+
+/// Thrown by a corpus walk that was told to stop.
+struct CorpusWalkStopped: Error {}

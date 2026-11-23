@@ -479,14 +479,17 @@ enum StartupBenchmark {
                 let ids = identifiers()
                 let size = max(1, (ids.count + slices - 1) / slices)
                 let chunks = stride(from: 0, to: ids.count, by: size).map { Array(ids[$0..<min($0 + size, ids.count)]) }
-                let lock = NSLock()
-                var total = 0
+                // CNContactStore is documented thread-safe and the key
+                // descriptors are immutable, but neither is marked Sendable.
+                nonisolated(unsafe) let sharedStore = store
+                nonisolated(unsafe) let sharedKeys = keys
+                let total = LockedCount()
                 DispatchQueue.concurrentPerform(iterations: chunks.count) { index in
                     let predicate = CNContact.predicateForContacts(withIdentifiers: chunks[index])
-                    let found = (try? store.unifiedContacts(matching: predicate, keysToFetch: keys).count) ?? 0
-                    lock.lock(); total += found; lock.unlock()
+                    let found = (try? sharedStore.unifiedContacts(matching: predicate, keysToFetch: sharedKeys).count) ?? 0
+                    total.add(found)
                 }
-                return total
+                return total.value
             }
             // Photo paths: ten contacts that have photos, read one at a time
             // (what each list row does today) and as one batch.
@@ -566,6 +569,24 @@ enum StartupBenchmark {
         guard !values.isEmpty else { return 0 }
         let sorted = values.sorted()
         return sorted[sorted.count / 2]
+    }
+}
+
+/// A count several threads add to.
+private final class LockedCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var total = 0
+
+    func add(_ amount: Int) {
+        lock.lock()
+        total += amount
+        lock.unlock()
+    }
+
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return total
     }
 }
 

@@ -89,9 +89,12 @@ public protocol SidecarStoreProtocol {
 // unreadable) and a link failure invalidate only link-derived values. Keeping
 // errors attached to their keys preserves these behaviors.
 protocol SidecarCorpusReading {
+    /// `shouldStop` is checked before each file is read and before each is
+    /// visited; once it returns true the walk throws `CorpusWalkStopped`.
     func walkCorpus(
         reading readKinds: Set<SidecarKind>,
         listing listedKinds: Set<SidecarKind>,
+        shouldStop: @escaping @Sendable () -> Bool,
         _ visit: (SidecarKey, Result<SidecarEnvelope?, Error>) throws -> Void
     ) throws
 }

@@ -396,6 +396,80 @@ struct StartupLoadBatchingTests {
         #expect(repository.people.map(\.localID) == ["zoe", "amy"])
     }
 
+    @Test
+    func aStoppedCorpusWalkReadsNothing() throws {
+        let counting = ScanCountingSidecarStore(wrapping: InMemorySidecarStore())
+        let sync = GuessWhoSync(
+            contacts: InMemoryContactStore(), events: InMemoryEventStore(), sidecars: counting, deviceID: "device-test")
+        try sync.stampContactTimestamp(
+            .viewed, at: SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001"), now: Date())
+        let scansBefore = counting.scanCount
+
+        #expect(throws: CorpusWalkStopped.self) { try sync.contactReloadProjection(shouldStop: { true }) }
+        #expect(counting.scanCount == scansBefore)
+        // Not stopped, the same walk reads the corpus.
+        _ = try sync.contactReloadProjection()
+        #expect(counting.scanCount > scansBefore)
+    }
+
+    @Test
+    func aStoppedFileSystemCorpusWalkThrowsBeforeReading() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gw-walk-stop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FileSystemSidecarStore(root: root, coordinatesUbiquitousAccess: false)
+        let sync = GuessWhoSync(
+            contacts: InMemoryContactStore(), events: InMemoryEventStore(), sidecars: store, deviceID: "device-test")
+        try sync.stampContactTimestamp(
+            .viewed, at: SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001"), now: Date())
+
+        #expect(throws: CorpusWalkStopped.self) { try sync.contactReloadProjection(shouldStop: { true }) }
+        let projection = try sync.contactReloadProjection()
+        #expect(projection.timestamps?.count == 1)
+    }
+
+    @Test
+    func aSidecarChangeDuringTheFetchStopsTheEarlyWalk() async throws {
+        let inner = InMemoryContactStore(contacts: [
+            reconciled(localID: "amy", uuid: "eeeeeeee-0000-0000-0000-000000000001", given: "Amy"),
+        ])
+        let store = GatedFetchAllContactStore(inner)
+        let sidecars = BlockingListingSidecarStore()
+        let sync = GuessWhoSync(contacts: inner, events: InMemoryEventStore(), sidecars: sidecars, deviceID: "device-test")
+        try sync.stampContactTimestamp(
+            .viewed, at: SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001"), now: Date())
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: store, sync: sync, notificationCenter: center)
+
+        sidecars.blockNextListing()
+        await store.arm()
+        let reload = Task { @MainActor in await repository.reload() }
+        await store.waitUntilEntered()
+        let walk = try #require(repository.pendingEarlyWalk)
+        #expect(sidecars.waitUntilListingBlocked())
+        let readsBefore = sidecars.readCount
+
+        // Another device's change arrives while Contacts is still answering.
+        center.post(
+            name: .guessWhoSidecarsDidChange,
+            object: nil,
+            userInfo: [GuessWhoSidecarsDidChangeKey.changeSet:
+                SidecarChangeSet(changedKeys: [SidecarKey(kind: .contact, id: "eeeeeeee-0000-0000-0000-000000000001")])]
+        )
+        await waitUntil { walk.stop.isStopped }
+        #expect(walk.stop.isStopped)
+
+        sidecars.releaseListing()
+        // Stopped right after its listing: it reads no envelope.
+        #expect(await walk.task.value == nil)
+        #expect(sidecars.readCount == readsBefore)
+
+        await store.openGate()
+        #expect(await reload.value == .published(itemCount: 1))
+        #expect(repository.earlyWalkUseCount == 0)
+    }
+
     // MARK: - Launch prefetch
 
     @Test
@@ -492,6 +566,50 @@ struct StartupLoadBatchingTests {
             )
         }
     }
+}
+
+/// An in-memory sidecar store whose next `allKeys()` can be held open, so a
+/// test can act while a corpus walk on another thread is mid-walk. Counts
+/// envelope reads.
+final class BlockingListingSidecarStore: SidecarStoreProtocol, @unchecked Sendable {
+    private let inner = InMemorySidecarStore()
+    private let lock = NSLock()
+    private var blocksNext = false
+    private var _readCount = 0
+    private let entered = DispatchSemaphore(value: 0)
+    private let release = DispatchSemaphore(value: 0)
+
+    var readCount: Int { lock.lock(); defer { lock.unlock() }; return _readCount }
+
+    func blockNextListing() { lock.lock(); blocksNext = true; lock.unlock() }
+    func waitUntilListingBlocked() -> Bool { entered.wait(timeout: .now() + 2) == .success }
+    func releaseListing() { release.signal() }
+
+    func allKeys() throws -> [SidecarKey] {
+        lock.lock()
+        let blocks = blocksNext
+        blocksNext = false
+        lock.unlock()
+        if blocks {
+            entered.signal()
+            release.wait()
+        }
+        return try inner.allKeys()
+    }
+    func read(_ key: SidecarKey) throws -> SidecarEnvelope? {
+        lock.lock(); _readCount += 1; lock.unlock()
+        return try inner.read(key)
+    }
+    func write(_ envelope: SidecarEnvelope, at key: SidecarKey) throws { try inner.write(envelope, at: key) }
+    func delete(_ key: SidecarKey) throws { try inner.delete(key) }
+    func downloadStatus(_ key: SidecarKey) -> SidecarDownloadStatus { inner.downloadStatus(key) }
+    func requestDownload(_ key: SidecarKey) throws { try inner.requestDownload(key) }
+    func writeBlob(_ data: Data, blobId: String, for key: SidecarKey) throws {
+        try inner.writeBlob(data, blobId: blobId, for: key)
+    }
+    func readBlob(blobId: String, for key: SidecarKey) throws -> Data? { try inner.readBlob(blobId: blobId, for: key) }
+    func deleteBlob(blobId: String, for key: SidecarKey) throws { try inner.deleteBlob(blobId: blobId, for: key) }
+    func blobIds(for key: SidecarKey) throws -> [String] { try inner.blobIds(for: key) }
 }
 
 /// Forwards to an `InMemoryContactStore`, overriding the batched reads so a

@@ -596,12 +596,15 @@ public final class ContactsRepository: NSObject {
         var fetchFailure: String?
         var clock = ReloadPhaseClock()
         #if canImport(os)
-        let signpostState = SyncSignpost.signposter.beginInterval("contacts_reload")
+        // Its own id: a superseded reload's interval can overlap the next one.
+        let signpostState = SyncSignpost.signposter.beginInterval(
+            "contacts_reload", id: SyncSignpost.signposter.makeSignpostID())
         defer { SyncSignpost.signposter.endInterval("contacts_reload", signpostState) }
         #endif
         // The sidecar corpus walk reads no Contacts data, so it runs while
         // Contacts answers instead of after; see `EarlyProjectionWalk`.
         let earlyWalk = startEarlyProjectionWalk()
+        earlyWalkState = earlyWalk == nil ? "none" : "superseded"
         do {
             let fetched = try await contactsStore.fetchAll()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
@@ -686,12 +689,19 @@ public final class ContactsRepository: NSObject {
     /// the fetch is never hidden. Changes from other devices need no check
     /// here: they arrive as `.guessWhoSidecarsDidChange`, which supersedes the
     /// reload's projection through `refreshGeneration`.
+    ///
+    /// Once `refreshGeneration` moves past the reload that started it, nothing
+    /// will use the walk's result, so `stop` ends it before it reads more
+    /// files. On iCloud storage the file watcher's launch-time full refresh
+    /// often lands during the Contacts fetch; without the stop, that launch
+    /// would walk the corpus one extra time.
     struct EarlyProjectionWalk {
         let task: Task<GuessWhoSync.ContactReloadProjection?, Never>
         let startedAtWriteGeneration: UInt64
+        let stop: CorpusWalkStop
 
-        /// The walk's projection, or nil when it failed or a local write
-        /// happened since it started.
+        /// The walk's projection, or nil when it failed, was stopped, or a
+        /// local write happened since it started.
         func projectionIfCurrent(sync: GuessWhoSync) async -> GuessWhoSync.ContactReloadProjection? {
             let projection = await task.value
             guard sync.localWriteGeneration.current == startedAtWriteGeneration else { return nil }
@@ -704,11 +714,25 @@ public final class ContactsRepository: NSObject {
         // Read before the walk starts, so a write racing its first reads
         // still counts as "since it started".
         let writeGeneration = sync.localWriteGeneration.current
-        return EarlyProjectionWalk(
-            task: Task { try? await sync.contactReloadProjection() },
-            startedAtWriteGeneration: writeGeneration
+        let stop = CorpusWalkStop()
+        let walk = EarlyProjectionWalk(
+            task: Task { try? await sync.contactReloadProjection(shouldStop: { stop.isStopped }) },
+            startedAtWriteGeneration: writeGeneration,
+            stop: stop
         )
+        pendingEarlyWalk = walk
+        return walk
     }
+
+    /// The early walk of the reload that currently owns `refreshGeneration`,
+    /// until that reload consumes it. Advancing `refreshGeneration` stops it.
+    @ObservationIgnored private(set) var pendingEarlyWalk: EarlyProjectionWalk?
+
+    /// What the latest reload did with its early walk, for its breadcrumb:
+    /// `used`, `rewalked` (a local write or a failed walk meant walking
+    /// again), `superseded` (a newer refresh made the projection moot, so the
+    /// walk was stopped), or `none` (no sidecar storage).
+    @ObservationIgnored private var earlyWalkState = "none"
 
     /// Times a reload used its early walk instead of walking again, for tests.
     @ObservationIgnored private(set) var earlyWalkUseCount = 0
@@ -725,6 +749,7 @@ public final class ContactsRepository: NSObject {
         var metadata: Logger.Metadata = [
             "contacts": .stringConvertible(contacts.count),
             "totalMs": .string(String(format: "%.1f", clock.totalMilliseconds)),
+            "earlyWalk": .string(earlyWalkState),
         ]
         for phase in clock.phases {
             metadata[phase.key] = .string(String(format: "%.1f", phase.milliseconds))
@@ -840,9 +865,16 @@ public final class ContactsRepository: NSObject {
         }
         let walkStartedAt = DispatchTime.now().uptimeNanoseconds
         let projection: GuessWhoSync.ContactReloadProjection?
-        if let earlyWalk, let early = await earlyWalk.projectionIfCurrent(sync: sync) {
-            projection = early
-            earlyWalkUseCount += 1
+        if let earlyWalk {
+            if pendingEarlyWalk?.stop === earlyWalk.stop { pendingEarlyWalk = nil }
+            if let early = await earlyWalk.projectionIfCurrent(sync: sync) {
+                projection = early
+                earlyWalkUseCount += 1
+                earlyWalkState = "used"
+            } else {
+                projection = try? await sync.contactReloadProjection()
+                earlyWalkState = "rewalked"
+            }
         } else {
             projection = try? await sync.contactReloadProjection()
         }
@@ -5760,7 +5792,14 @@ public final class ContactsRepository: NSObject {
     /// `contactReloadGeneration` below because a projection refresh cannot
     /// replace it. `reload()` also clears pending work it subsumes, so full and
     /// scoped projection reads cannot clobber each other in either order.
-    @ObservationIgnored private var refreshGeneration = 0
+    @ObservationIgnored private var refreshGeneration = 0 {
+        didSet {
+            // The reload that started the pending early walk no longer owns
+            // the projection, so nothing will use that walk; stop it.
+            pendingEarlyWalk?.stop.stop()
+            pendingEarlyWalk = nil
+        }
+    }
 
     /// Direct Contacts reload ownership, deliberately separate from
     /// `refreshGeneration`: sidecar work can supersede projection reads but can
