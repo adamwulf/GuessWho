@@ -114,6 +114,13 @@ def parse_run(path):
                 fields.get("sinceProcessStartMs"))
             metrics["photos: visible rows"] = number(fields.get("visibleRows"))
             metrics["photos: visible rows with photo"] = number(fields.get("withPhoto"))
+            if "rowsFlaggedWithPhoto" in fields:
+                # Builds with the startup cache: visible rows whose contact
+                # has a photo, against which `withPhoto` (seeds on screen)
+                # is compared at the cached frame.
+                metrics["photos: visible rows flagged with photo"] = number(fields.get("rowsFlaggedWithPhoto"))
+            if "fromCache" in fields:
+                metrics["photos: visible thumbnails from cache"] = 1 if fields.get("fromCache") == "true" else 0
         elif msg == "bench visible thumbnails verified":
             # Builds with the startup cache: the rows' live thumbnails, after
             # the seeds the cached paint showed.
