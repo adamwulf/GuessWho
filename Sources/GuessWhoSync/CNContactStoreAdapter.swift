@@ -392,6 +392,89 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         }
     }
 
+    /// Largest identifier list one batched read sends. Keeps each query's
+    /// predicate bounded; a bigger request becomes several queries.
+    static let maximumBatchSize = 250
+
+    /// One unified query per `maximumBatchSize` records instead of one per
+    /// record (see "Batched reads" in `ContactStoreProtocol`).
+    public func fetch(localIDs: [String]) async throws -> [String: Contact] {
+        var found: [String: Contact] = [:]
+        for chunk in Self.batches(of: localIDs) {
+            let contacts = try await runOnWorkQueue { store in
+                try Self.withSignpost("contacts_batch_fetch") {
+                    let predicate = CNContact.predicateForContacts(withIdentifiers: chunk)
+                    return try store.unifiedContacts(matching: predicate, keysToFetch: Self.keys)
+                        .map(Self.toContact)
+                }
+            }
+            let requested = Set(chunk)
+            for contact in contacts where requested.contains(contact.localID) {
+                found[contact.localID] = contact
+            }
+        }
+        // Anything the batch didn't return is read on its own, which is exactly
+        // what callers did before batching: a record that is really gone stays
+        // absent, and one Contacts would return under another identifier is
+        // still found under the identifier asked for.
+        for localID in Self.batches(of: localIDs).joined() where found[localID] == nil {
+            Self.fetchLog.notice("batched contact read missed a record; reading it alone",
+                                 metadata: ["localID": .string(localID)])
+            if let contact = try await fetch(localID: localID) {
+                found[localID] = contact
+            }
+        }
+        return found
+    }
+
+    /// One unified query per `maximumBatchSize` thumbnails instead of one per
+    /// row (see "Batched reads" in `ContactStoreProtocol`).
+    public func loadThumbnailImageData(localIDs: [String]) async throws -> [String: Data?] {
+        var found: [String: Data?] = [:]
+        for chunk in Self.batches(of: localIDs) {
+            let thumbnails = try await runOnWorkQueue { store in
+                try Self.withSignpost("contacts_batch_thumbnails") {
+                    let predicate = CNContact.predicateForContacts(withIdentifiers: chunk)
+                    return try store.unifiedContacts(matching: predicate, keysToFetch: Self.thumbnailKeys)
+                        .map { ($0.identifier, $0.thumbnailImageData) }
+                }
+            }
+            let requested = Set(chunk)
+            for (localID, data) in thumbnails where requested.contains(localID) {
+                found[localID] = .some(data)
+            }
+        }
+        // Same fallback as `fetch(localIDs:)`: a single read keeps the old
+        // per-row outcome, including "no such contact" (absent).
+        for localID in Self.batches(of: localIDs).joined() where found[localID] == nil {
+            Self.fetchLog.notice("batched thumbnail read missed a record; reading it alone",
+                                 metadata: ["localID": .string(localID)])
+            do {
+                found[localID] = .some(try await loadThumbnailImageData(localID: localID))
+            } catch ContactStoreError.contactNotFound(_) {
+                continue
+            }
+        }
+        return found
+    }
+
+    /// `localIDs` without repeats, in order, split into query-sized batches.
+    static func batches(of localIDs: [String]) -> [[String]] {
+        var seen: Set<String> = []
+        let unique = localIDs.filter { seen.insert($0).inserted }
+        return stride(from: 0, to: unique.count, by: maximumBatchSize).map {
+            Array(unique[$0..<min($0 + maximumBatchSize, unique.count)])
+        }
+    }
+
+    private static func withSignpost<T>(_ name: StaticString, _ body: () throws -> T) rethrows -> T {
+        #if canImport(os)
+        let state = SyncSignpost.signposter.beginInterval(name)
+        defer { SyncSignpost.signposter.endInterval(name, state) }
+        #endif
+        return try body()
+    }
+
     public func fetchSources() async throws -> [ContactSource] {
         try await runOnWorkQueue { store in
             try store.containers(matching: nil).map(Self.toContactSource)

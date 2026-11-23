@@ -1184,9 +1184,11 @@ extension GuessWhoSync {
             try sidecarLocks.withLock(forKey: newKey) {
                 try sidecars.write(newEnvelope, at: newKey)
             }
+            localWriteGeneration.advance()
             try sidecarLocks.withLock(forKey: oldKey) {
                 try sidecars.delete(oldKey)
             }
+            localWriteGeneration.advance()
 
             migrated.append((oldExternalID: legacy.original, newUUID: newUUID))
             mapping[legacy.lowered] = newUUID

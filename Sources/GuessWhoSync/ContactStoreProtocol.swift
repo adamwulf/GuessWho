@@ -68,6 +68,12 @@ public protocol ContactStoreProtocol: Actor {
     func loadImageData(localID: String) async throws -> Data?
     func loadThumbnailImageData(localID: String) async throws -> Data?
 
+    // Batched reads; see "Batched reads" below. Declared here (not only in
+    // the extension) so a conformer's override is what a caller holding a
+    // `ContactStoreProtocol` reaches; the extension supplies the defaults.
+    func fetch(localIDs: [String]) async throws -> [String: Contact]
+    func loadThumbnailImageData(localIDs: [String]) async throws -> [String: Data?]
+
     /// Write (or clear, with `nil`) the contact's photo bytes. Image bytes are
     /// owned on this dedicated path rather than through `save(_:)` — the latter
     /// deliberately preserves whatever bytes already exist so a field
@@ -129,4 +135,49 @@ public extension ContactStoreProtocol {
     /// the store-change signal is a harmless no-op. Only `CNContactStoreAdapter`
     /// (the single-flight adapter) overrides this.
     func invalidateInFlightFetchAll() async {}
+}
+
+// MARK: - Batched reads
+//
+// Contacts unifies every query against the whole address book, so each unified
+// read pays a fixed cost that does not depend on how many records it returns
+// (about 180 ms per query at 3,000 contacts on the iOS Simulator, against
+// about 0.2 ms per record; see docs/research/startup-contacts-load.md). Reading
+// many records one at a time pays that cost once per record. These batched
+// reads let a caller pay it once per batch.
+//
+// Unlike `fetchMemberLocalIDs`, these DO have defaults: each default is the
+// per-record loop the callers used before, so a conformer that doesn't
+// override one behaves exactly as it always did, only without the batching.
+// `CNContactStoreAdapter` overrides both with one query per batch.
+public extension ContactStoreProtocol {
+    /// The records for `localIDs`, keyed by `localID`. A `localID` that does
+    /// not resolve is absent from the result. Throws when the read as a whole
+    /// fails.
+    func fetch(localIDs: [String]) async throws -> [String: Contact] {
+        var found: [String: Contact] = [:]
+        for localID in localIDs where found[localID] == nil {
+            if let contact = try await fetch(localID: localID) {
+                found[localID] = contact
+            }
+        }
+        return found
+    }
+
+    /// Thumbnail bytes for `localIDs`, keyed by `localID`, with the same three
+    /// outcomes as `loadThumbnailImageData(localID:)`: a contact with a
+    /// thumbnail maps to its bytes, a contact without one maps to `nil`, and a
+    /// `localID` that does not resolve is absent. Throws when the read as a
+    /// whole fails.
+    func loadThumbnailImageData(localIDs: [String]) async throws -> [String: Data?] {
+        var found: [String: Data?] = [:]
+        for localID in localIDs where found[localID] == nil {
+            do {
+                found[localID] = .some(try await loadThumbnailImageData(localID: localID))
+            } catch ContactStoreError.contactNotFound(_) {
+                continue
+            }
+        }
+        return found
+    }
 }

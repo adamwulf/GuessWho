@@ -236,6 +236,8 @@ public enum ContactsRepositoryReloadOutcome: Equatable, Sendable {
 @Observable
 public final class ContactsRepository: NSObject {
     private let contactsStore: ContactStoreProtocol
+    /// Folds the list rows' Contacts thumbnail reads into batched reads.
+    @ObservationIgnored private let thumbnailBatcher: ContactThumbnailBatcher
 
     // The sidecar write engine and the standalone favorites store. BOTH are
     // Optional and nil in the `.unavailable` storage state (no writable sidecar
@@ -522,6 +524,9 @@ public final class ContactsRepository: NSObject {
         photoSourceDefaults: UserDefaults = .standard
     ) {
         self.contactsStore = contacts
+        self.thumbnailBatcher = ContactThumbnailBatcher { localIDs in
+            try await contacts.loadThumbnailImageData(localIDs: localIDs)
+        }
         self.sync = sync
         self.favorites = favorites
         self.notificationCenter = notificationCenter
@@ -594,6 +599,9 @@ public final class ContactsRepository: NSObject {
         let signpostState = SyncSignpost.signposter.beginInterval("contacts_reload")
         defer { SyncSignpost.signposter.endInterval("contacts_reload", signpostState) }
         #endif
+        // The sidecar corpus walk reads no Contacts data, so it runs while
+        // Contacts answers instead of after; see `EarlyProjectionWalk`.
+        let earlyWalk = startEarlyProjectionWalk()
         do {
             let fetched = try await contactsStore.fetchAll()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
@@ -625,7 +633,8 @@ public final class ContactsRepository: NSObject {
         if generation == refreshGeneration {
             await refreshFullSidecarProjectionCaches(
                 generation: generation,
-                groupIdentities: fetchedContacts ? .resolveAndRefreshAll : .none
+                groupIdentities: fetchedContacts ? .resolveAndRefreshAll : .none,
+                earlyWalk: earlyWalk
             )
         } else if fetchedContacts {
             // Preserve the independent group-identity refresh even when a
@@ -668,6 +677,41 @@ public final class ContactsRepository: NSObject {
     }
 
     private static let reloadLog = Logger(label: "sync.contact-reload")
+
+    /// A corpus walk started at the top of `reload()` so it overlaps the
+    /// Contacts fetch instead of following it. Its result is used only when
+    /// this device wrote no sidecar while it ran (the engine's
+    /// `localWriteGeneration` is unchanged); otherwise the reload walks again,
+    /// exactly as it did before the overlap, so a stamp or link written during
+    /// the fetch is never hidden. Changes from other devices need no check
+    /// here: they arrive as `.guessWhoSidecarsDidChange`, which supersedes the
+    /// reload's projection through `refreshGeneration`.
+    struct EarlyProjectionWalk {
+        let task: Task<GuessWhoSync.ContactReloadProjection?, Never>
+        let startedAtWriteGeneration: UInt64
+
+        /// The walk's projection, or nil when it failed or a local write
+        /// happened since it started.
+        func projectionIfCurrent(sync: GuessWhoSync) async -> GuessWhoSync.ContactReloadProjection? {
+            let projection = await task.value
+            guard sync.localWriteGeneration.current == startedAtWriteGeneration else { return nil }
+            return projection
+        }
+    }
+
+    private func startEarlyProjectionWalk() -> EarlyProjectionWalk? {
+        guard let sync else { return nil }
+        // Read before the walk starts, so a write racing its first reads
+        // still counts as "since it started".
+        let writeGeneration = sync.localWriteGeneration.current
+        return EarlyProjectionWalk(
+            task: Task { try? await sync.contactReloadProjection() },
+            startedAtWriteGeneration: writeGeneration
+        )
+    }
+
+    /// Times a reload used its early walk instead of walking again, for tests.
+    @ObservationIgnored private(set) var earlyWalkUseCount = 0
 
     /// Milliseconds the most recent full corpus walk took inside
     /// `refreshFullSidecarProjectionCaches`, so the reload breadcrumb can split
@@ -758,7 +802,8 @@ public final class ContactsRepository: NSObject {
     @discardableResult
     private func refreshFullSidecarProjectionCaches(
         generation: Int,
-        groupIdentities pass: GroupIdentityPass = .none
+        groupIdentities pass: GroupIdentityPass = .none,
+        earlyWalk: EarlyProjectionWalk? = nil
     ) async -> GuessWhoSync.ContactReloadProjection? {
         guard let sync else {
             contactTimestampsByID = [:]
@@ -767,7 +812,13 @@ public final class ContactsRepository: NSObject {
             return nil
         }
         let walkStartedAt = DispatchTime.now().uptimeNanoseconds
-        let projection = try? await sync.contactReloadProjection()
+        let projection: GuessWhoSync.ContactReloadProjection?
+        if let earlyWalk, let early = await earlyWalk.projectionIfCurrent(sync: sync) {
+            projection = early
+            earlyWalkUseCount += 1
+        } else {
+            projection = try? await sync.contactReloadProjection()
+        }
         lastProjectionWalkMilliseconds = ReloadPhaseClock.milliseconds(
             from: walkStartedAt, to: DispatchTime.now().uptimeNanoseconds)
         guard generation == refreshGeneration else {
@@ -1555,7 +1606,9 @@ public final class ContactsRepository: NSObject {
     private func systemPhoto(for contact: Contact, kind: ContactPhotoKind) async throws -> ContactPhoto? {
         switch kind {
         case .thumbnail:
-            guard let data = try await contactsStore.loadThumbnailImageData(localID: contact.localID) else {
+            // Batched with the other rows asking at the same time; same three
+            // outcomes as the single read (bytes, nil, contactNotFound).
+            guard let data = try await thumbnailBatcher.thumbnail(localID: contact.localID) else {
                 if contact.imageDataAvailable {
                     Self.photoLog.notice("thumbnail missing despite imageDataAvailable=true", metadata: [
                         "localID": .string(contact.localID),
@@ -5580,6 +5633,20 @@ public final class ContactsRepository: NSObject {
     /// (or removes it when the store reports it gone); a thrown re-read leaves the
     /// prior cached projection in place — the error is isolated to this one
     /// `localID`, never aborting a batch or leaving indexes half-built.
+    private func refetch(localID: String, into working: inout ContactWorkingSet) async {
+        do {
+            if let fresh = try await contactsStore.fetch(localID: localID) {
+                working.upsert(fresh, at: localID)
+            } else {
+                working.remove(localID: localID)
+            }
+            lastError = nil
+        } catch {
+            // Same isolation as the array form below.
+            recordFailure("Contact fetch failed", error)
+        }
+    }
+
     private func refetch(localID: String, into working: inout [Contact]) async {
         do {
             let fresh = try await contactsStore.fetch(localID: localID)
@@ -6031,20 +6098,46 @@ public final class ContactsRepository: NSObject {
 
     private func apply(_ changeSet: ContactChangeSet) async {
         guard !changeSet.changes.isEmpty else { return }
-        // Coalesce the whole delta into ONE index rebuild: apply every change to
-        // a single local copy (re-fetching `.updated` records as we go, in
-        // history order — a delete then re-add of the same localID must settle as
-        // present), then commit once — one rebuild per BATCH, not per change.
-        var updated = contacts
+        // Read every updated record in ONE batched store read up front (one
+        // unified query costs about the same as one record), then apply the
+        // changes in history order to a single local copy and commit once —
+        // one index rebuild per BATCH, not per change. A delete then re-add of
+        // the same localID still settles as present: the batch holds each
+        // record's current state, exactly what the per-change re-read saw.
+        let updatedIDs = changeSet.changes.compactMap { change -> String? in
+            if case .updated(let localID) = change { return localID }
+            return nil
+        }
+        // Nil means "read each updated record on its own" — the fallback when
+        // the batch as a whole failed, which keeps each failure isolated to
+        // its own record.
+        var fetched: [String: Contact]?
+        if !updatedIDs.isEmpty {
+            do {
+                fetched = try await contactsStore.fetch(localIDs: updatedIDs)
+            } catch {
+                recordFailure("Contacts batch fetch failed", error)
+            }
+        }
+        var working = ContactWorkingSet(contacts)
         for change in changeSet.changes {
             switch change {
             case .updated(let localID):
-                await refetch(localID: localID, into: &updated)
+                if let fetched {
+                    if let fresh = fetched[localID] {
+                        working.upsert(fresh, at: localID)
+                    } else {
+                        working.remove(localID: localID)
+                    }
+                } else {
+                    await refetch(localID: localID, into: &working)
+                }
             case .deleted(let localID):
-                updated.removeAll { $0.localID == localID }
+                working.remove(localID: localID)
             }
         }
-        setContacts(updated)
+        if fetched != nil { lastError = nil }
+        setContacts(working.contacts)
         postDidReload()
     }
 

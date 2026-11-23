@@ -182,6 +182,13 @@ public final class GuessWhoSync: @unchecked Sendable {
     internal let placeCorpusCache = PlaceCorpusCache()
     internal let linkCorpusCache = LinkCorpusCache()
 
+    /// Advances after every sidecar envelope write or delete this engine
+    /// makes. A corpus walk started early (the contacts reload starts its walk
+    /// alongside the Contacts fetch) compares it before and after to learn
+    /// whether this device changed anything the walk may have missed; changes
+    /// from other devices arrive as `.guessWhoSidecarsDidChange` instead.
+    internal let localWriteGeneration = LocalWriteGeneration()
+
     /// One launch-stable contact-detail Recent Events window. The attendee
     /// index is keyed by exact interval, so recomputing `Date()` per contact
     /// would miss by seconds and repeat the 11-year EventKit walk.
@@ -342,6 +349,7 @@ public final class GuessWhoSync: @unchecked Sendable {
     /// callers to remember cache maintenance. Conflict reconciliation uses the
     /// store's multi-version API and invalidates explicitly after its write.
     private func invalidateCorpusCaches(ifAffectedBy key: SidecarKey) {
+        localWriteGeneration.advance()
         invalidatePlaceCorpus(ifAffectedBy: key)
         if key.kind == .link {
             invalidateLinkCorpus()
@@ -1902,8 +1910,13 @@ public final class GuessWhoSync: @unchecked Sendable {
                 if !error.isSidecarTimeout { moveBack(moved, from: winnerKey, after: error) }
                 throw error
             }
+            // Advanced after the winner's write too: these multi-key writes
+            // bypass `KeyLockedContext`, whose `didWrite` advances it for every
+            // other envelope write.
+            localWriteGeneration.advance()
             for loser in losers {
                 try sidecars.delete(SidecarKey(kind: .contact, id: loser))
+                localWriteGeneration.advance()
             }
             return folded
         }
