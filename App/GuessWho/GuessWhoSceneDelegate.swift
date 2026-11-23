@@ -524,14 +524,23 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 let organization = department.organization
                 list.select(contactID: organization.contactID)
                 let nav = showContactDetail(contact: organization, appDelegate: appDelegate)
-                pushCatalystDepartmentMembers(
-                    ref: DepartmentReference(
-                        organizationID: organization.contactID,
-                        department: department.department
-                    ),
-                    on: nav,
-                    appDelegate: appDelegate
+                let ref = DepartmentReference(
+                    organizationID: organization.contactID,
+                    department: department.department
                 )
+                let repository = appDelegate.contactsRepository
+                if repository.isShowingProvisionalContacts {
+                    // Resolved from the launch cache's rows: the members page
+                    // reads the full cache, so push it once the fetch lands —
+                    // unless this card has been replaced by then.
+                    Task { @MainActor [weak self, weak nav] in
+                        await repository.waitUntilInitialLoadCompletes()
+                        guard let self, let nav, nav.viewIfLoaded?.window != nil else { return }
+                        self.pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
+                    }
+                    return
+                }
+                pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
                 return
             }
             guard let contact = item.contact else { return }

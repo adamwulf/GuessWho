@@ -51,6 +51,9 @@ final class FavoriteContextMenuRouter {
     /// mid-apply) or to a kind with no menu.
     func configuration(forRowAt indexPath: IndexPath) -> UIContextMenuConfiguration? {
         if let contact = contactForRow(indexPath) {
+            // As below: a row painted from the launch cache gets its menu once
+            // the full fetch lands.
+            guard repository.contact(id: contact.contactID) != nil else { return nil }
             return addToGroupMenu.configuration(for: [contact])
         }
         guard let item = itemForRow(indexPath) else { return nil }

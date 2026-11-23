@@ -215,6 +215,44 @@ struct ContactListLaunchTests {
         #expect(second.repository.earlyWalkUseCount == 1)
     }
 
+    @Test("Under a time sort, a walk spoiled by a local write skips the cached paint rather than misorder it")
+    func timeOrderWithoutAUsableWalkSkipsThePaint() async throws {
+        let world = await World()
+        let sync = GuessWhoSync(contacts: world.store, events: InMemoryEventStore(),
+                                sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+                                       now: Date(timeIntervalSince1970: 2_000_000))
+        _ = await launch(world, sync: sync) { $0.sortOrder = .lastViewed }
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, sync: sync, notificationCenter: center,
+                                            listCache: world.cache)
+        repository.sortOrder = .lastViewed
+        var painted = false
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in painted = true }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        // A local sidecar write after the launch walk began spoils its result.
+        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                                       now: Date(timeIntervalSince1970: 3_000_000))
+        await repository.reload()
+        #expect(!painted)
+        #expect(repository.people.map(\.localID) == ["A", "C", "B"])
+    }
+
+    @Test("A contact edited and then deleted while closed is simply gone from the paint")
+    func editThenDeleteWhileClosed() async throws {
+        let world = await World()
+        _ = await launch(world)
+        var renamed = Self.people[1]
+        renamed.givenName = "Robert"
+        try await world.store.save(renamed, author: "com.apple.Contacts")
+        try await world.store.delete(localID: "B", author: "com.apple.Contacts")
+        let second = await launch(world)
+        #expect(second.provisionalNames == ["Ann Adams", "Cy Carter"])
+        #expect(Self.flatten(try #require(second.provisional)) == Self.flatten(second.final))
+    }
+
     @Test("A sidecar change before the launch reload stops the launch walk; the reload walks again")
     func sidecarChangeStopsTheLaunchWalk() async throws {
         let world = await World()

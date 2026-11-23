@@ -893,10 +893,11 @@ public final class ContactsRepository: NSObject {
             }
             listCacheState.launchProvisional = launch
             provisional = launch
-            // The cached paint waits for the sidecar walk (timestamps and link
-            // counts), so start it now rather than when the launch reload
-            // starts after scene setup; that reload adopts it. A sidecar change
-            // before then stops it, and the reload walks as before.
+            // Under a time sort or a Linked filter the cached paint waits for
+            // the sidecar walk (timestamps and link counts), so start it now
+            // rather than when the launch reload starts after scene setup;
+            // that reload adopts it. A sidecar change before then stops it,
+            // and the reload walks as before.
             if sync != nil, pendingEarlyWalk == nil {
                 listCacheState.launchWalk = startEarlyProjectionWalk(
                     report: ReloadWalkReport(earlyWalk: "superseded"))
@@ -955,9 +956,17 @@ public final class ContactsRepository: NSObject {
         // run (~90 ms warm on the benchmark simulator, beside the fetch), so
         // wait only when the paint would otherwise be wrong.
         let paintNeedsWalk = sortOrder.isTimeOrder || peopleFilter == .linked || organizationsFilter == .linked
-        if paintNeedsWalk, let earlyWalk, let sync,
-           let projection = await earlyWalk.projectionIfCurrent(sync: sync),
-           generation == refreshGeneration {
+        // Without sidecar storage there is nothing to walk: the final list
+        // has no timestamps or links either.
+        if paintNeedsWalk, let sync {
+            guard let earlyWalk,
+                  let projection = await earlyWalk.projectionIfCurrent(sync: sync),
+                  generation == refreshGeneration else {
+                // No usable walk (a sidecar write or change since it began):
+                // the cached rows would paint in the wrong order or with the
+                // wrong rows, so the full fetch paints instead.
+                return
+            }
             // The same values the reload installs after its fetch; installing
             // them now changes nothing but when they arrive.
             contactTimestampsByID = projection.timestamps ?? [:]

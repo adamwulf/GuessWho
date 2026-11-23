@@ -139,6 +139,17 @@ final class OrganizationsListViewController: UIViewController {
         deselectSelectedTableRowOnNavigationReturn(in: tableView, animated: animated)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        deferredSelection?.cancel()
+        deferredSelection = nil
+    }
+
+    /// A phantom organization picked while the launch cache's rows show,
+    /// waiting to open until the full fetch lands. See
+    /// `tableView(_:didSelectRowAt:)`.
+    private var deferredSelection: Task<Void, Never>?
+
     // MARK: - Programmatic selection
 
     /// Highlight `id`'s row and scroll it into view without republishing the
@@ -556,6 +567,10 @@ final class OrganizationsListViewController: UIViewController {
 
 extension OrganizationsListViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        // Any new pick replaces a phantom opening still waiting on the
+        // launch's full fetch.
+        deferredSelection?.cancel()
+        deferredSelection = nil
         let row = dataSource.itemIdentifier(for: indexPath)
         // Before the editing-mode early return — see
         // `ContactsListViewController.tableView(_:didSelectRowAt:)`. Only a real
@@ -575,10 +590,12 @@ extension OrganizationsListViewController: UITableViewDelegate {
                 // Painted from the launch cache: the phantom page lists the
                 // people who name the company from the full cache, so open it
                 // once the full fetch lands (well under a second), resolved
-                // again from that data.
-                Task { [weak self] in
+                // again from that data. One at a time: a later pick, or
+                // leaving the list, cancels it.
+                deferredSelection = Task { [weak self] in
                     guard let self else { return }
                     await self.repository.waitUntilInitialLoadCompletes()
+                    guard !Task.isCancelled else { return }
                     if let phantom = self.repository.phantomOrganization(key: key) {
                         self.didSelectPhantomOrganization(phantom)
                     }
@@ -857,7 +874,7 @@ private final class OrganizationCell: UITableViewCell {
                 let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     guard self?.representedID == id else { return }
-                    self?.iconView.image = image ?? placeholder
+                    self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                 }
             }
         }

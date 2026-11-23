@@ -2,17 +2,20 @@ import Foundation
 import Logging
 
 public extension Notification.Name {
-    /// Posted when `ContactsRepository` publishes its provisional People
-    /// list: the rows saved on an earlier launch, proved current (or corrected)
+    /// Posted when `ContactsRepository` publishes its provisional list rows:
+    /// the rows saved on an earlier launch, proved current (or corrected)
     /// against the Contacts change history, shown before the launch's full
-    /// fetch lands. See docs/research/contacts-startup-cache.md.
+    /// fetch lands. See docs/contact-list-cache.md.
     ///
     /// Deliberately NOT `.contactsRepositoryDidReload`: `contacts`, its
     /// lookups and `hasCompletedInitialLoad` are untouched, so nothing that
     /// waits for the real data (state restoration, the Mail bridge, an open
-    /// card) can mistake this for it. Only a list that paints from
-    /// `peopleSectionIDs` / `listContact(id:)` observes it. The full fetch's
-    /// `.contactsRepositoryDidReload` follows and replaces these rows.
+    /// card) can mistake this for it. Only the lists that paint those rows
+    /// observe it — People, Organizations, Favorites and the Mac sidebar,
+    /// through `peopleSectionIDs`, `organizationRowSectionIDs`,
+    /// `phantomOrganizations`, `favoriteListItems(…,
+    /// includingProvisionalContacts: true)` and `listContact(id:)`. The full
+    /// fetch's `.contactsRepositoryDidReload` follows and replaces these rows.
     /// `object` is the posting repository.
     static let contactsRepositoryProvisionalListDidChange =
         Notification.Name("ContactsRepositoryProvisionalListDidChange")
@@ -172,18 +175,21 @@ enum ContactListLaunch {
             return finish("history-reset", wipe: true)
         }
 
-        var updatedIDs: [String] = []
-        var seen: Set<String> = []
-        var changedIDs: Set<String> = []
+        // Re-read only records whose LAST change is an update: one updated
+        // and then deleted while the app was closed ends removed either way,
+        // and reading it would only miss the batch and cost a single read.
+        var order: [String] = []
+        var lastIsUpdate: [String: Bool] = [:]
         for change in delta.changes {
+            let (localID, isUpdate): (String, Bool)
             switch change {
-            case .updated(let localID):
-                changedIDs.insert(localID)
-                if seen.insert(localID).inserted { updatedIDs.append(localID) }
-            case .deleted(let localID):
-                changedIDs.insert(localID)
+            case .updated(let id): (localID, isUpdate) = (id, true)
+            case .deleted(let id): (localID, isUpdate) = (id, false)
             }
+            if lastIsUpdate.updateValue(isUpdate, forKey: localID) == nil { order.append(localID) }
         }
+        let changedIDs = Set(order)
+        let updatedIDs = order.filter { lastIsUpdate[$0] == true }
         metadata["changes"] = .stringConvertible(delta.changes.count)
         metadata["updated"] = .stringConvertible(updatedIDs.count)
         guard updatedIDs.count <= maximumReplayedUpdates else {

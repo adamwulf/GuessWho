@@ -972,8 +972,9 @@ private final class ContactCell: UITableViewCell {
                 let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     guard self?.representedID == id else { return }
-                    // No photo now: a seed shown meanwhile must not linger.
-                    self?.iconView.image = image ?? placeholder
+                    // A "no photo" answer has dropped the seed, so the initials
+                    // show; a failed load keeps the seed until a real answer.
+                    self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                 }
             }
         }

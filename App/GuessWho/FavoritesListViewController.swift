@@ -142,6 +142,16 @@ final class FavoritesListViewController: UIViewController {
         deselectSelectedTableRowOnNavigationReturn(in: tableView, animated: animated)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        deferredSelection?.cancel()
+        deferredSelection = nil
+    }
+
+    /// A department favorite picked while the launch cache's rows show, waiting
+    /// to open until the full fetch lands. See `tableView(_:didSelectRowAt:)`.
+    private var deferredSelection: Task<Void, Never>?
+
     /// Rows applied before the list had a window (the launch cache's) are
     /// recorded once it does.
     override func viewDidLayoutSubviews() {
@@ -475,6 +485,10 @@ final class FavoritesListViewController: UIViewController {
 
 extension FavoritesListViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        // Any new pick replaces a department opening still waiting on the
+        // launch's full fetch.
+        deferredSelection?.cancel()
+        deferredSelection = nil
         guard let itemID = dataSource.itemIdentifier(for: indexPath),
               let item = favoriteItemsByID[itemID] else { return }
         switch item.kind {
@@ -502,11 +516,13 @@ extension FavoritesListViewController: UITableViewDelegate {
             if repository.isShowingProvisionalContacts {
                 // Painted from the launch cache: the members list reads the
                 // full cache, so open it once the full fetch lands (well under
-                // a second), resolved again from that data.
-                Task { [weak self] in
+                // a second), resolved again from that data. One at a time: a
+                // later pick, or leaving the list, cancels it.
+                deferredSelection = Task { [weak self] in
                     guard let self else { return }
                     await self.repository.waitUntilInitialLoadCompletes()
-                    guard let favorite = self.store.items.first(where: { $0.matches(itemID) }),
+                    guard !Task.isCancelled,
+                          let favorite = self.store.items.first(where: { $0.matches(itemID) }),
                           let department = self.repository.favoriteListItems(
                               from: [favorite], event: { _ in nil }).first?.department else { return }
                     self.didSelectDepartment(department)
@@ -825,7 +841,7 @@ private final class FavoriteCell: UITableViewCell {
                         let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                         await MainActor.run {
                             guard self?.representedContactID == id else { return }
-                            self?.iconView.image = image ?? placeholder
+                            self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                         }
                     }
                 }
