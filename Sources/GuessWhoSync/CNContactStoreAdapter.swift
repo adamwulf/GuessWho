@@ -22,6 +22,13 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     typealias FetchAllWork = @Sendable (CNContactStore, [CNKeyDescriptor]) throws -> [Contact]
     private let fetchAllWork: FetchAllWork
 
+    /// Reads the change-history token right before the full enumeration (see
+    /// `fetchAllWithHistoryToken()`). Production reads the store's
+    /// `currentHistoryToken`; the test seam reads nothing, so a test never
+    /// touches the developer's own Contacts.
+    typealias HistoryTokenRead = @Sendable (CNContactStore) -> Data?
+    private let historyTokenRead: HistoryTokenRead
+
     /// One shared Task per active full unified fetch. Actor isolation is the
     /// lock for this state: `fetchAll()` records the Task before its first
     /// suspension, and every overlapping actor entry that JOINS awaits that same
@@ -34,7 +41,7 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// `invalidateInFlightFetchAll()`).
     private typealias InFlightFetchAll = (
         id: UInt64,
-        task: Task<[Contact], Error>,
+        task: Task<ContactFetchResult, Error>,
         callerCount: Int,
         startedAt: UInt64,
         startGeneration: UInt64
@@ -83,13 +90,19 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         self.fetchAllWork = { store, keys in
             try Self.enumerateAllContacts(store: store, keys: keys)
         }
+        self.historyTokenRead = { store in store.currentHistoryToken as Data? }
     }
 
     /// Store-free test seam for the blocking full-fetch operation. Internal so
     /// production callers cannot replace Contacts behavior.
-    init(store: CNContactStore = CNContactStore(), fetchAllWork: @escaping FetchAllWork) {
+    init(
+        store: CNContactStore = CNContactStore(),
+        fetchAllWork: @escaping FetchAllWork,
+        historyTokenRead: @escaping HistoryTokenRead = { _ in nil }
+    ) {
         self.store = store
         self.fetchAllWork = fetchAllWork
+        self.historyTokenRead = historyTokenRead
     }
 
     /// Stamped on every `CNSaveRequest` this adapter executes so our own writes
@@ -180,6 +193,26 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         Self.mapAuthorization(CNContactStore.authorizationStatus(for: .contacts))
     }
 
+    /// Like `contactsAuthorizationStatus()`, but `.limited` stays `.limited`:
+    /// the contact list cache is used only with full access. `async` to match
+    /// the protocol requirement exactly, so it — not the protocol extension's
+    /// default, which can't see limited access — is what every caller reaches
+    /// (see `invalidateInFlightFetchAll()`). It never suspends.
+    public nonisolated func contactsAccessLevel() async -> ContactsAccessLevel {
+        Self.mapAccessLevel(CNContactStore.authorizationStatus(for: .contacts))
+    }
+
+    static func mapAccessLevel(_ status: CNAuthorizationStatus) -> ContactsAccessLevel {
+        switch status {
+        case .authorized: return .full
+        case .limited: return .limited
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .notDetermined
+        @unknown default: return .denied
+        }
+    }
+
     /// Prompt for contacts access on this actor's store and return the
     /// resulting `StoreAccessResult`. `requestAccess(for:)` is a no-op once the
     /// user has already decided; a thrown error is surfaced as `.denied` with a
@@ -219,6 +252,14 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     }
 
     public func fetchAll() async throws -> [Contact] {
+        try await fetchAllWithHistoryToken().contacts
+    }
+
+    /// The one full unified enumeration, with the change-history token read
+    /// on the work queue immediately before it. The queue is serial, so the
+    /// contacts reflect every change before the token. `fetchAll()` shares
+    /// this flight.
+    public func fetchAllWithHistoryToken() async throws -> ContactFetchResult {
         // Join an existing flight ONLY when it began under the current
         // store-change generation. A flight that started before an external
         // change (the generation bumped by `invalidateInFlightFetchAll()`) is
@@ -245,9 +286,11 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
         let startedAt = DispatchTime.now().uptimeNanoseconds
         let generation = storeChangeGeneration
         let fetchAllWork = self.fetchAllWork
+        let historyTokenRead = self.historyTokenRead
         let task = Task { [self] in
             try await runOnWorkQueue { store in
-                try fetchAllWork(store, Self.keys)
+                let token = historyTokenRead(store)
+                return ContactFetchResult(contacts: try fetchAllWork(store, Self.keys), historyToken: token)
             }
         }
         let flight = (id: id, task: task, callerCount: 1, startedAt: startedAt, startGeneration: generation)
@@ -269,9 +312,9 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
     /// genuine reload retries instead of caching an error.
     private func finishFetchAll(
         _ flight: InFlightFetchAll
-    ) async throws -> [Contact] {
+    ) async throws -> ContactFetchResult {
         do {
-            let contacts = try await flight.task.value
+            let result = try await flight.task.value
             if let current = inFlightFetchAll, current.id == flight.id {
                 inFlightFetchAll = nil
                 let elapsedNanos = DispatchTime.now().uptimeNanoseconds - current.startedAt
@@ -280,12 +323,12 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
                     metadata: [
                         "fetchID": .stringConvertible(current.id),
                         "callers": .stringConvertible(current.callerCount),
-                        "contacts": .stringConvertible(contacts.count),
+                        "contacts": .stringConvertible(result.contacts.count),
                         "durationMs": .stringConvertible(Double(elapsedNanos) / 1_000_000),
                     ]
                 )
             }
-            return contacts
+            return result
         } catch {
             if let current = inFlightFetchAll, current.id == flight.id {
                 inFlightFetchAll = nil
@@ -693,47 +736,67 @@ public actor CNContactStoreAdapter: ContactStoreProtocol {
                 )
             }
 
-            let request = CNChangeHistoryFetchRequest()
-            // The token is opaque `Data`; pass it straight through. nil here
-            // means "from the beginning" per Apple's contract.
-            request.startingToken = token
             // Our own writes are tagged with this author (every CNSaveRequest
             // routes through makeSaveRequest), so they never surface in the
             // delta.
-            request.excludedTransactionAuthors = [Self.transactionAuthor]
-            // Group / membership churn must never enter the contact delta.
-            request.includeGroupChanges = false
-
-            // Per TN3149 the enumeration is visitor-driven; token invalidation /
-            // first-run / truncation arrives as a DropEverything event in the
-            // stream, NOT a thrown error. Genuine I/O / auth failures still throw
-            // and propagate. The fetch goes through the ObjC shim because the
-            // underlying enumeratorForChangeHistoryFetchRequest call is
-            // Swift-unavailable.
-            let visitor = ChangeHistoryVisitor()
-            var fetchedToken: NSData?
-            let events = try Self.runChangeHistoryFetch(store: store, request: request, token: &fetchedToken)
-            // Each event dispatches itself to the matching visitor method via
-            // `acceptEventVisitor:`, preserving history order.
-            for event in events {
-                event.accept(visitor)
-            }
-
-            // currentHistoryToken can be nil on an empty store; persist Data()
-            // in that case so the cursor is still a stable, advanceable value.
-            let newToken = (fetchedToken as Data?) ?? Data()
-            // First-run (nil token) returned early above, so here a full reload
-            // is required only when the history stream dropped everything (token
-            // invalidation / truncation) — in which case the partial delta is
-            // meaningless and the caller rebuilds from a full reload.
-            let requiresFullReload = visitor.droppedEverything
-            let changes = requiresFullReload ? [] : visitor.changes
-            return ContactChangeSet(
-                changes: changes,
-                newToken: newToken,
-                requiresFullReload: requiresFullReload
-            )
+            return try Self.historyChanges(store: store, since: token, excludingOwnWrites: true)
         }
+    }
+
+    /// The history since a contact list snapshot's token, own writes
+    /// included: the repository applied them after that snapshot was taken,
+    /// so the snapshot does not reflect them.
+    public func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
+        try await runOnWorkQueue { store in
+            try Self.historyChanges(store: store, since: token, excludingOwnWrites: false)
+        }
+    }
+
+    private static func historyChanges(
+        store: CNContactStore,
+        since token: Data?,
+        excludingOwnWrites: Bool
+    ) throws -> ContactChangeSet {
+        let request = CNChangeHistoryFetchRequest()
+        // The token is opaque `Data`; pass it straight through. nil here
+        // means "from the beginning" per Apple's contract.
+        request.startingToken = token
+        if excludingOwnWrites {
+            request.excludedTransactionAuthors = [Self.transactionAuthor]
+        }
+        // Group / membership churn must never enter the contact delta.
+        request.includeGroupChanges = false
+
+        // Per TN3149 the enumeration is visitor-driven; token invalidation /
+        // first-run / truncation arrives as a DropEverything event in the
+        // stream, NOT a thrown error. Genuine I/O / auth failures still throw
+        // and propagate. The fetch goes through the ObjC shim because the
+        // underlying enumeratorForChangeHistoryFetchRequest call is
+        // Swift-unavailable.
+        let visitor = ChangeHistoryVisitor()
+        var fetchedToken: NSData?
+        let events = try Self.runChangeHistoryFetch(store: store, request: request, token: &fetchedToken)
+        // Each event dispatches itself to the matching visitor method via
+        // `acceptEventVisitor:`, preserving history order.
+        for event in events {
+            event.accept(visitor)
+        }
+
+        // currentHistoryToken can be nil on an empty store; persist Data()
+        // in that case so the cursor is still a stable, advanceable value.
+        let newToken = (fetchedToken as Data?) ?? Data()
+        // A nil token never reaches here (`changes(since:)` returns early,
+        // `listSnapshotChanges` takes a non-optional one), so a full reload is
+        // required only when the history stream dropped everything (token
+        // invalidation / truncation) — in which case the partial delta is
+        // meaningless and the caller rebuilds from a full reload.
+        let requiresFullReload = visitor.droppedEverything
+        let changes = requiresFullReload ? [] : visitor.changes
+        return ContactChangeSet(
+            changes: changes,
+            newToken: newToken,
+            requiresFullReload: requiresFullReload
+        )
     }
 
     public func loadImageData(localID: String) async throws -> Data? {

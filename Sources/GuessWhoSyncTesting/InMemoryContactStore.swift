@@ -97,6 +97,35 @@ public actor InMemoryContactStore: ContactStoreProtocol {
         return Array(contactsByID.values)
     }
 
+    /// `fetchAll()` and the op-log head it reflects, read together on this
+    /// actor so no write can fall between them — the same guarantee the real
+    /// adapter's serial work queue gives.
+    ///
+    /// `async`, like the other two cache witnesses below, to match the
+    /// protocol requirement exactly: a synchronous method would lose overload
+    /// resolution to the protocol extension's async default whenever it is
+    /// called on this concrete type, so the default would answer instead.
+    public func fetchAllWithHistoryToken() async throws -> ContactFetchResult {
+        ContactFetchResult(contacts: try fetchAll(), historyToken: Self.encodeToken(nextOpSeq - 1))
+    }
+
+    /// Models limited access, which `contactsAuthorizationStatus()` reports
+    /// as `.authorized`. Test hook: `setLimitedAccess(_:)`.
+    private var limitedAccess = false
+
+    public func setLimitedAccess(_ limited: Bool) {
+        limitedAccess = limited
+    }
+
+    public func contactsAccessLevel() async -> ContactsAccessLevel {
+        switch authorizationStatus {
+        case .authorized: return limitedAccess ? .limited : .full
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .notDetermined
+        }
+    }
+
     public func fetch(localID: String) throws -> Contact? {
         guard var contact = contactsByID[localID] else { return nil }
         // §7.4 — single-contact path auto-corrects `imageDataAvailable`
@@ -327,6 +356,26 @@ public actor InMemoryContactStore: ContactStoreProtocol {
     // MARK: - changes(since:)
 
     public func changes(since token: Data?) throws -> ContactChangeSet {
+        try changes(since: token, excluding: excludedTransactionAuthors)
+    }
+
+    /// The snapshot form: every author, our own included.
+    public func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
+        listSnapshotHistoryReads += 1
+        if let error = listSnapshotChangesError { throw error }
+        return try changes(since: token, excluding: [])
+    }
+
+    /// Test hooks for the snapshot history read: how many ran, and an error
+    /// to throw instead.
+    public private(set) var listSnapshotHistoryReads = 0
+    private var listSnapshotChangesError: Error?
+
+    public func setListSnapshotChangesError(_ error: Error?) {
+        listSnapshotChangesError = error
+    }
+
+    private func changes(since token: Data?, excluding excludedAuthors: [String]) throws -> ContactChangeSet {
         // The cursor that leaves the caller fully caught up: the seq of the
         // newest logged op (0 when nothing has been logged yet).
         let headSeq = nextOpSeq - 1
@@ -350,7 +399,7 @@ public actor InMemoryContactStore: ContactStoreProtocol {
             .filter { $0.seq > sinceSeq }
             .filter { op in
                 guard let author = op.author else { return true }
-                return !excludedTransactionAuthors.contains(author)
+                return !excludedAuthors.contains(author)
             }
             .map { $0.change }
         return ContactChangeSet(changes: changes, newToken: headToken, requiresFullReload: false)

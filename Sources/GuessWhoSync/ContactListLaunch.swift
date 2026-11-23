@@ -1,0 +1,192 @@
+import Foundation
+import Logging
+
+public extension Notification.Name {
+    /// Posted when `ContactsRepository` publishes its provisional People
+    /// list: the rows saved on an earlier launch, proved current (or corrected)
+    /// against the Contacts change history, shown before the launch's full
+    /// fetch lands. See docs/research/contacts-startup-cache.md.
+    ///
+    /// Deliberately NOT `.contactsRepositoryDidReload`: `contacts`, its
+    /// lookups and `hasCompletedInitialLoad` are untouched, so nothing that
+    /// waits for the real data (state restoration, the Mail bridge, an open
+    /// card) can mistake this for it. Only a list that paints from
+    /// `peopleSectionIDs` / `listContact(id:)` observes it. The full fetch's
+    /// `.contactsRepositoryDidReload` follows and replaces these rows.
+    /// `object` is the posting repository.
+    static let contactsRepositoryProvisionalListDidChange =
+        Notification.Name("ContactsRepositoryProvisionalListDidChange")
+}
+
+/// The cached rows a launch paints before its first full fetch lands, with the
+/// same identity lookups as the repository's real cache. Each `Contact` holds
+/// only a list row's values (`ContactListSnapshot.Row.contact`).
+struct ProvisionalContactList {
+    let contacts: [Contact]
+    private let byLocalID: [String: Contact]
+    private let guessWhoIDToLocalID: [String: String]
+
+    init(_ contacts: [Contact]) {
+        self.contacts = contacts
+        var byLocalID: [String: Contact] = [:]
+        var byGuessWhoID: [String: String] = [:]
+        byLocalID.reserveCapacity(contacts.count)
+        for contact in contacts {
+            byLocalID[contact.localID] = contact
+            if let guessWhoID = ContactID(contact: contact).guessWhoID {
+                byGuessWhoID[guessWhoID] = contact.localID
+            }
+        }
+        self.byLocalID = byLocalID
+        self.guessWhoIDToLocalID = byGuessWhoID
+    }
+
+    /// Same resolution as `ContactsRepository.contact(id:)`: GuessWho ID first,
+    /// then the Contacts identifier.
+    func contact(id: ContactID) -> Contact? {
+        if let guessWhoID = id.guessWhoID, let localID = guessWhoIDToLocalID[guessWhoID] {
+            return byLocalID[localID]
+        }
+        return byLocalID[id.localID]
+    }
+}
+
+/// The repository's bookkeeping for the cache, kept in one stored property.
+/// Touched only on the main actor, from `ContactsRepository`.
+final class ContactListCacheState {
+    /// The launch pipeline started by `prefetchForLaunch()`, until the first
+    /// reload takes it.
+    var launchProvisional: Task<[Contact]?, Never>?
+    /// The rows on screen before the first full fetch lands; nil after.
+    var provisional: ProvisionalContactList?
+    /// The last snapshot write, so writes land in order.
+    var saveTail: Task<Void, Never>?
+}
+
+/// The launch half of the cache: load the snapshot and prove it current
+/// against the Contacts change history before anything is shown.
+enum ContactListLaunch {
+    /// A delta with more updated records than one batched read
+    /// (`CNContactStoreAdapter.maximumBatchSize`) is cheaper to settle with
+    /// the full fetch that follows anyway.
+    static let maximumReplayedUpdates = 250
+
+    private static let log = Logger(label: "sync.contact-list-cache")
+
+    /// The rows to paint, or nil to take the uncached path. Runs off the main
+    /// actor. In order: Contacts access must be full; the snapshot must load
+    /// and pass its checks; the iCloud and Contacts-account fingerprints must
+    /// match; the change history since its token must be readable and must
+    /// not have been reset; and any records it updated are re-read in one
+    /// batch. Then the delta is replayed onto the rows. Every failure that
+    /// says the cache is wrong (not merely unreadable right now) wipes it.
+    static func prepare(store: ContactStoreProtocol, cache: ContactListCache) async -> [Contact]? {
+        var clock = ReloadPhaseClock()
+        var metadata: Logger.Metadata = [:]
+        func finish(_ outcome: String, wipe: Bool = false) -> [Contact]? {
+            if wipe { cache.wipe(reason: outcome) }
+            metadata["outcome"] = .string(outcome)
+            metadata["totalMs"] = .string(String(format: "%.1f", clock.totalMilliseconds))
+            for phase in clock.phases { metadata[phase.key] = .string(String(format: "%.1f", phase.milliseconds)) }
+            log.info("contact list cache launch", metadata: metadata)
+            return nil
+        }
+        #if canImport(os)
+        let signpost = SyncSignpost.signposter.beginInterval("contacts_list_cache_launch")
+        defer { SyncSignpost.signposter.endInterval("contacts_list_cache_launch", signpost) }
+        #endif
+
+        let access = await store.contactsAccessLevel()
+        guard access == .full else {
+            // Limited access, a denial or a revoked grant: nothing cached may
+            // be read, and nothing written under full access may linger.
+            return finish("access-\(access)", wipe: true)
+        }
+
+        let load = cache.loadSnapshot()
+        clock.lap("readMs")
+        let snapshot: ContactListSnapshot
+        switch load {
+        case .missing: return finish("missing")
+        case .unreadable: return finish("unreadable")
+        case .rejected(let reason): return finish("rejected-\(reason)")
+        case .loaded(let loaded): snapshot = loaded
+        }
+        metadata["rows"] = .stringConvertible(snapshot.rows.count)
+
+        guard snapshot.iCloudFingerprint == cache.iCloudFingerprint else {
+            return finish("icloud-account-changed", wipe: true)
+        }
+        do {
+            let sources = try await store.fetchSources()
+            guard snapshot.accountsFingerprint == ContactListCache.accountsFingerprint(sources) else {
+                return finish("contacts-accounts-changed", wipe: true)
+            }
+        } catch {
+            metadata.merge(error.logMetadata()) { _, new in new }
+            return finish("accounts-read-failed")
+        }
+        clock.lap("accountsMs")
+
+        let delta: ContactChangeSet
+        do {
+            delta = try await store.listSnapshotChanges(since: snapshot.historyToken)
+        } catch {
+            metadata.merge(error.logMetadata()) { _, new in new }
+            return finish("history-read-failed")
+        }
+        clock.lap("historyMs")
+        guard !delta.requiresFullReload else {
+            // Expired token, truncated history, or a reset database: the rows
+            // can't be proved current, and may not be this book at all.
+            return finish("history-reset", wipe: true)
+        }
+
+        var updatedIDs: [String] = []
+        var seen: Set<String> = []
+        var changedIDs: Set<String> = []
+        for change in delta.changes {
+            switch change {
+            case .updated(let localID):
+                changedIDs.insert(localID)
+                if seen.insert(localID).inserted { updatedIDs.append(localID) }
+            case .deleted(let localID):
+                changedIDs.insert(localID)
+            }
+        }
+        metadata["changes"] = .stringConvertible(delta.changes.count)
+        metadata["updated"] = .stringConvertible(updatedIDs.count)
+        guard updatedIDs.count <= maximumReplayedUpdates else {
+            return finish("too-many-changes")
+        }
+
+        var fetched: [String: Contact] = [:]
+        if !updatedIDs.isEmpty {
+            do {
+                fetched = try await store.fetch(localIDs: updatedIDs)
+            } catch {
+                metadata.merge(error.logMetadata()) { _, new in new }
+                return finish("refetch-failed")
+            }
+        }
+        clock.lap("refetchMs")
+
+        let before = snapshot.rows.map(\.contact)
+        let contacts = ContactListSnapshot.replay(delta.changes, fetched: fetched, ontoContacts: before)
+        // A changed contact's seed photo may be stale; drop it before anything
+        // can paint it. Both its old and new identity, since a merge or a
+        // first GuessWho write moves it.
+        var staleKeys: Set<String> = []
+        for contact in before where changedIDs.contains(contact.localID) {
+            staleKeys.insert(ContactID(contact: contact).effectiveID)
+        }
+        for (localID, contact) in fetched where changedIDs.contains(localID) {
+            staleKeys.insert(ContactID(contact: contact).effectiveID)
+        }
+        for key in staleKeys { cache.removeThumbnailSeed(forKey: key) }
+        clock.lap("replayMs")
+        metadata["shownRows"] = .stringConvertible(contacts.count)
+        _ = finish("used")
+        return contacts
+    }
+}

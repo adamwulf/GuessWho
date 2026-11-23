@@ -1,0 +1,410 @@
+import Testing
+import Foundation
+@testable import GuessWhoSync
+import GuessWhoSyncTesting
+
+/// The contact list startup cache end to end through `ContactsRepository`:
+/// a launch saves the People list's rows, the next launch proves them current
+/// against the change history and paints them before its full fetch lands,
+/// and every reason not to trust them falls back to the uncached path (and
+/// wipes the cache when the reason says it is wrong).
+/// See docs/research/contacts-startup-cache.md.
+@Suite("Contact list launch cache")
+@MainActor
+struct ContactListLaunchTests {
+    static let iCloud = Data(repeating: 7, count: 32)
+    static let sources = [ContactSource(id: "icloud-container", name: "iCloud")]
+
+    static func person(_ localID: String, _ given: String, _ family: String, uuid: String? = nil,
+                       email: String? = nil) -> Contact {
+        Contact(
+            localID: localID,
+            givenName: given,
+            familyName: family,
+            organizationName: "Acme",
+            emailAddresses: email.map { [LabeledValue(label: "work", value: $0)] } ?? [],
+            urlAddresses: uuid.map { [LabeledValue(label: "", value: "\(SidecarKey.guessWhoContactURLPrefix)\($0)")] } ?? []
+        )
+    }
+
+    static let people = [
+        person("A", "Ann", "Adams", uuid: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", email: "ann@example.com"),
+        person("B", "Bob", "Brown"),
+        person("C", "Cy", "Carter", uuid: "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+        Contact(localID: "O", contactType: .organization, organizationName: "Globex"),
+    ]
+
+    /// One launch's world: a store, the cache directory, and the center the
+    /// repository posts on.
+    final class World {
+        let store: InMemoryContactStore
+        let directory: URL
+        var iCloud = ContactListLaunchTests.iCloud
+
+        init(contacts: [Contact] = ContactListLaunchTests.people) async {
+            store = InMemoryContactStore(contacts: contacts)
+            await store.setSources(ContactListLaunchTests.sources)
+            directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ContactListLaunchTests-\(UUID().uuidString)", isDirectory: true)
+        }
+
+        deinit { try? FileManager.default.removeItem(at: directory) }
+
+        var cache: ContactListCache { ContactListCache(directory: directory, iCloudFingerprint: iCloud) }
+    }
+
+    /// What one launch showed: the provisional sections (nil when nothing was
+    /// painted from the cache) and the final ones.
+    struct Launch {
+        let repository: ContactsRepository
+        let center: NotificationCenter
+        let provisional: [(String, [ContactID])]?
+        let provisionalNames: [String]
+        let final: [(String, [ContactID])]
+    }
+
+    /// Launch the way the app does: prefetch at didFinishLaunching, then the
+    /// launch reload; wait for the snapshot write.
+    func launch(_ world: World, sync: GuessWhoSync? = nil, configure: (ContactsRepository) -> Void = { _ in }) async -> Launch {
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, sync: sync, notificationCenter: center,
+                                            listCache: world.cache)
+        configure(repository)
+        var provisional: [(String, [ContactID])]?
+        var provisionalNames: [String] = []
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated {
+                #expect(repository.isShowingProvisionalContacts)
+                #expect(!repository.hasCompletedInitialLoad)
+                #expect(repository.contacts.isEmpty)
+                let sections = repository.peopleSectionIDs
+                provisional = sections
+                provisionalNames = sections.flatMap(\.1).compactMap { repository.listContact(id: $0)?.displayName }
+            }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(!repository.isShowingProvisionalContacts)
+        await repository.waitForListCacheWritesForTesting()
+        return Launch(repository: repository, center: center, provisional: provisional,
+                      provisionalNames: provisionalNames, final: repository.peopleSectionIDs)
+    }
+
+    /// Deliver a change set the way the watcher does and wait for the
+    /// repository to apply it.
+    func deliver(_ changeSet: ContactChangeSet, to launch: Launch) async {
+        final class Box: @unchecked Sendable { var token: NSObjectProtocol? }
+        let box = Box()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            box.token = launch.center.addObserver(forName: .contactsRepositoryDidReload, object: launch.repository,
+                                                  queue: nil) { _ in
+                if let token = box.token { launch.center.removeObserver(token) }
+                continuation.resume()
+            }
+            launch.center.post(name: .guessWhoContactsDidChange, object: nil,
+                               userInfo: [GuessWhoContactsDidChangeKey.changeSet: changeSet])
+        }
+    }
+
+    static func flatten(_ sections: [(String, [ContactID])]) -> [String] {
+        sections.flatMap { title, ids in ids.map { "\(title):\($0.logValue)" } }
+    }
+
+    func savedSnapshot(_ world: World) -> ContactListSnapshot? {
+        if case .loaded(let snapshot) = world.cache.loadSnapshot() { return snapshot }
+        return nil
+    }
+
+    // MARK: - Save and relaunch
+
+    @Test("A first launch paints nothing cached and saves the list with the pre-fetch token")
+    func firstLaunchSaves() async throws {
+        let world = await World()
+        let first = await launch(world)
+        #expect(first.provisional == nil)
+        let snapshot = try #require(savedSnapshot(world))
+        #expect(Set(snapshot.rows.map(\.localID)) == ["A", "B", "C", "O"])
+        let head = try await world.store.fetchAllWithHistoryToken().historyToken
+        #expect(snapshot.historyToken == head, "saved \(Array(snapshot.historyToken)) head \(Array(head ?? Data()))")
+        #expect(snapshot.iCloudFingerprint == Self.iCloud)
+        #expect(snapshot.accountsFingerprint == ContactListCache.accountsFingerprint(Self.sources))
+        // Only row fields were written.
+        let bytes = try Data(contentsOf: world.cache.snapshotURL)
+        #expect(bytes.range(of: Data("ann@example.com".utf8)) == nil)
+    }
+
+    @Test("A relaunch paints the saved list before the fetch, identical to what the fetch shows")
+    func relaunchPaintsSavedList() async throws {
+        let world = await World()
+        _ = await launch(world)
+        let second = await launch(world)
+        let provisional = try #require(second.provisional)
+        #expect(Self.flatten(provisional) == Self.flatten(second.final))
+        #expect(second.provisionalNames == ["Ann Adams", "Bob Brown", "Cy Carter"])
+    }
+
+    @Test("Cached rows resolve only through listContact(id:), never contact(id:)")
+    func provisionalRowsStayOutOfTheCache() async throws {
+        let world = await World()
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: center, listCache: world.cache)
+        var checked = false
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated {
+                let id = repository.peopleSectionIDs.flatMap(\.1)[0]
+                #expect(repository.contact(id: id) == nil)
+                let row = repository.listContact(id: id)
+                #expect(row?.displayName == "Ann Adams")
+                #expect(row?.emailAddresses.isEmpty == true)
+                checked = true
+            }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(checked)
+        let id = repository.peopleSectionIDs.flatMap(\.1)[0]
+        #expect(repository.listContact(id: id)?.emailAddresses.map(\.value) == ["ann@example.com"])
+    }
+
+    @Test("Changes made in Contacts while closed are applied before the paint")
+    func externalChangesReplay() async throws {
+        let world = await World()
+        _ = await launch(world)
+        var renamed = Self.people[1]
+        renamed.givenName = "Robert"
+        try await world.store.save(renamed, author: "com.apple.Contacts")
+        try await world.store.delete(localID: "C", author: "com.apple.Contacts")
+        try await world.store.save(Self.person("D", "Dee", "Diaz"), author: "com.apple.Contacts")
+
+        let second = await launch(world)
+        #expect(second.provisionalNames == ["Ann Adams", "Robert Brown", "Dee Diaz"])
+        #expect(Self.flatten(try #require(second.provisional)) == Self.flatten(second.final))
+    }
+
+    @Test("GuessWho's own writes since the snapshot are applied too")
+    func ownWritesReplay() async throws {
+        let world = await World()
+        _ = await launch(world)
+        var renamed = Self.people[0]
+        renamed.familyName = "Zed"
+        try await world.store.save(renamed, author: InMemoryContactStore.selfTransactionAuthor)
+        let second = await launch(world)
+        #expect(second.provisionalNames == ["Bob Brown", "Cy Carter", "Ann Zed"])
+    }
+
+    @Test("A time order paints in its final order, from the early sidecar walk")
+    func timeOrderPaintsFinalOrder() async throws {
+        let world = await World()
+        let sync = GuessWhoSync(contacts: world.store, events: InMemoryEventStore(),
+                                sidecars: InMemorySidecarStore(), deviceID: "device-test")
+        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "cccccccc-cccc-cccc-cccc-cccccccccccc"),
+                                       now: Date(timeIntervalSince1970: 2_000_000))
+        try sync.stampContactTimestamp(.viewed, at: SidecarKey(kind: .contact, id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
+                                       now: Date(timeIntervalSince1970: 1_000_000))
+        _ = await launch(world, sync: sync) { $0.sortOrder = .lastViewed }
+        let second = await launch(world, sync: sync) { $0.sortOrder = .lastViewed }
+        #expect(second.provisionalNames == ["Cy Carter", "Ann Adams", "Bob Brown"])
+        #expect(Self.flatten(try #require(second.provisional)) == Self.flatten(second.final))
+    }
+
+    @Test("A search during the paint matches the row's names, not its emails")
+    func searchDuringProvisional() async throws {
+        let world = await World()
+        _ = await launch(world)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: world.store, notificationCenter: center, listCache: world.cache)
+        var byName = 0
+        var byEmail = -1
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: repository,
+                                          queue: nil) { _ in
+            MainActor.assumeIsolated {
+                repository.peopleSearch = "bob"
+                byName = repository.peopleSectionIDs.flatMap(\.1).count
+                repository.peopleSearch = "ann@example"
+                byEmail = repository.peopleSectionIDs.flatMap(\.1).count
+            }
+        }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(byName == 1)
+        #expect(byEmail == 0)
+        #expect(repository.peopleSectionIDs.flatMap(\.1).count == 1) // the email matches once loaded
+    }
+
+    // MARK: - Fallbacks
+
+    @Test("A reset history paints nothing, wipes the cache, and saves afresh")
+    func historyResetWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        // History moves past the snapshot's token, then is dropped.
+        try await world.store.save(Self.person("D", "Dee", "Diaz"), author: "com.apple.Contacts")
+        await world.store.simulateDropEverything()
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+        let head = try await world.store.fetchAllWithHistoryToken().historyToken
+        #expect(savedSnapshot(world)?.historyToken == head)
+    }
+
+    @Test("Limited access neither reads nor keeps the cache")
+    func limitedAccessWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        await world.store.setLimitedAccess(true)
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.loadSnapshot() == .missing)
+    }
+
+    @Test("Denied access neither reads nor keeps the cache")
+    func deniedAccessWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        await world.store.setAuthorizationStatus(.denied)
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.loadSnapshot() == .missing)
+    }
+
+    @Test("A Contacts account added or removed wipes the cache")
+    func accountsChangeWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "k")
+        await world.store.setSources(Self.sources + [ContactSource(id: "gmail", name: "Gmail")])
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "k") == nil)
+        #expect(savedSnapshot(world) != nil) // rebuilt by this launch
+    }
+
+    @Test("Another iCloud account wipes the cache")
+    func iCloudChangeWipes() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "k")
+        world.iCloud = Data(repeating: 9, count: 32)
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "k") == nil)
+        #expect(savedSnapshot(world)?.iCloudFingerprint == Data(repeating: 9, count: 32))
+    }
+
+    @Test("A damaged snapshot paints nothing and is replaced")
+    func corruptSnapshotFallsBack() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try Data("not a snapshot".utf8).write(to: world.cache.snapshotURL)
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(savedSnapshot(world)?.rows.count == 4)
+    }
+
+    @Test("An unreadable history keeps the cache but paints nothing")
+    func historyReadFailureFallsBack() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "k")
+        await world.store.setListSnapshotChangesError(CocoaError(.fileReadUnknown))
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "k") == Data([1]))
+    }
+
+    @Test("More updates than one batched read skips the paint")
+    func tooManyChangesFallsBack() async throws {
+        let world = await World()
+        _ = await launch(world)
+        for index in 0...ContactListLaunch.maximumReplayedUpdates {
+            try await world.store.save(Self.person("N\(index)", "New", "Person\(index)"), author: "com.apple.Contacts")
+        }
+        let second = await launch(world)
+        #expect(second.provisional == nil)
+        #expect(second.final.flatMap(\.1).count == 3 + ContactListLaunch.maximumReplayedUpdates + 1)
+    }
+
+    @Test("Without a cache the launch is unchanged")
+    func noCacheConfigured() async {
+        let store = InMemoryContactStore(contacts: Self.people)
+        let center = NotificationCenter()
+        let repository = ContactsRepository(contacts: store, notificationCenter: center)
+        var posted = false
+        let observer = center.addObserver(forName: .contactsRepositoryProvisionalListDidChange, object: nil,
+                                          queue: nil) { _ in posted = true }
+        defer { center.removeObserver(observer) }
+        repository.prefetchForLaunch()
+        await repository.reload()
+        #expect(!posted)
+        #expect(repository.peopleSectionIDs.flatMap(\.1).count == 3)
+    }
+
+    // MARK: - Seed thumbnails
+
+    @Test("A seed round-trips through the repository by contact identity")
+    func seedRoundTrip() async throws {
+        let world = await World()
+        let first = await launch(world)
+        let id = try #require(first.final.flatMap(\.1).first)
+        #expect(await first.repository.listThumbnailSeed(for: id) == nil)
+        first.repository.storeListThumbnailSeed(Data([1, 2, 3]), for: id)
+        await first.repository.waitForListCacheWritesForTesting()
+        #expect(await first.repository.listThumbnailSeed(for: id) == Data([1, 2, 3]))
+        first.repository.removeListThumbnailSeed(for: id)
+        await first.repository.waitForListCacheWritesForTesting()
+        #expect(await first.repository.listThumbnailSeed(for: id) == nil)
+    }
+
+    @Test("A launch drops the seeds of contacts that changed while closed")
+    func launchDropsChangedSeeds() async throws {
+        let world = await World()
+        _ = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        try world.cache.storeThumbnailSeed(Data([2]), forKey: "cccccccc-cccc-cccc-cccc-cccccccccccc")
+        var changed = Self.people[0]
+        changed.imageDataAvailable = true
+        try await world.store.save(changed, author: "com.apple.Contacts")
+        let second = await launch(world)
+        #expect(second.provisional != nil)
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "cccccccc-cccc-cccc-cccc-cccccccccccc") == Data([2]))
+    }
+
+    @Test("A change delta while running drops that contact's seed")
+    func watcherDeltaDropsSeed() async throws {
+        let world = await World()
+        let first = await launch(world)
+        try world.cache.storeThumbnailSeed(Data([1]), forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        try world.cache.storeThumbnailSeed(Data([2]), forKey: "B")
+        let token = try #require(savedSnapshot(world)?.historyToken)
+        var changed = Self.people[0]
+        changed.givenName = "Anne"
+        try await world.store.save(changed, author: "com.apple.Contacts")
+        let delta = try await world.store.changes(since: token)
+        #expect(!delta.changes.isEmpty)
+        await deliver(delta, to: first)
+        await first.repository.waitForListCacheWritesForTesting()
+        #expect(world.cache.thumbnailSeed(forKey: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") == nil)
+        #expect(world.cache.thumbnailSeed(forKey: "B") == Data([2]))
+    }
+
+    // MARK: - Ordering
+
+    @Test("Identically named contacts order by identifier, whatever order they arrive in")
+    func identicalNamesOrderStably() async {
+        let twins = [Self.person("Z2", "Sam", "Lee"), Self.person("Z1", "Sam", "Lee"), Self.person("Z3", "Sam", "Lee")]
+        for arrangement in [twins, twins.reversed()] {
+            let repository = ContactsRepository(contacts: InMemoryContactStore(contacts: arrangement),
+                                                notificationCenter: NotificationCenter())
+            await repository.reload()
+            #expect(repository.people.map(\.localID) == ["Z1", "Z2", "Z3"])
+        }
+    }
+}
