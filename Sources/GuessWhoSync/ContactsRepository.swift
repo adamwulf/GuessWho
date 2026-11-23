@@ -269,9 +269,9 @@ public final class ContactsRepository: NSObject {
     /// flake while `--no-parallel` passes).
     private let notificationCenter: NotificationCenter
 
-    /// The device-local People list cache (docs/research/contacts-startup-cache.md),
-    /// or nil when the host doesn't keep one (tests, sample data). Nil changes
-    /// nothing about how the repository loads.
+    /// The device-local list cache (docs/contact-list-cache.md), or nil when
+    /// the host doesn't keep one (tests, sample data). Nil changes nothing
+    /// about how the repository loads.
     @ObservationIgnored private let listCache: ContactListCache?
     @ObservationIgnored private let listCacheState = ContactListCacheState()
 
@@ -639,7 +639,7 @@ public final class ContactsRepository: NSObject {
         } else {
             earlyWalk = startEarlyProjectionWalk(report: walkReport)
         }
-        // A launch with a cached People list paints it now, while the full
+        // A launch with cached list rows paints them now, while the full
         // fetch (already started by `prefetchForLaunch()`) runs.
         if !hasCompletedInitialLoad, let launchProvisional = listCacheState.launchProvisional {
             listCacheState.launchProvisional = nil
@@ -877,7 +877,7 @@ public final class ContactsRepository: NSObject {
     /// adapter's store-change generation). A store without a single-flight
     /// simply fetches twice. Returns the task so a test can await it.
     ///
-    /// With a list cache, it first proves the saved People list current
+    /// With a list cache, it first proves the saved list rows current
     /// (`ContactListLaunch.prepare`) for the launch reload to paint, then
     /// starts the fetch. The proof's change-history read and re-read run on
     /// the same serial Contacts queue as the fetch, so they go first rather
@@ -916,9 +916,11 @@ public final class ContactsRepository: NSObject {
 
     // MARK: - Contact list startup cache
     //
-    // docs/research/contacts-startup-cache.md. The cached rows live apart from
-    // `contacts` (`listCacheState.provisional`) and only the People list reads
-    // them, through `peopleSectionIDs` and `listContact(id:)`.
+    // docs/contact-list-cache.md. The cached rows live apart from `contacts`
+    // (`listCacheState.provisional`), and only the painted lists read them:
+    // `peopleSectionIDs`, `organizationRowSectionIDs`, the
+    // `phantomOrganizations` property, `favoriteListItems(…,
+    // includingProvisionalContacts: true)` and `listContact(id:)`.
 
     /// True from the provisional paint until the first full fetch lands.
     public var isShowingProvisionalContacts: Bool {
@@ -934,10 +936,9 @@ public final class ContactsRepository: NSObject {
         return listCacheState.provisional?.contact(id: id)
     }
 
-    /// Paint the launch's proved-current rows, once the early sidecar walk
-    /// has the timestamps and link counts that sort and badge them, so the
-    /// first paint already has the final order and badges. Skipped when a
-    /// newer reload took over or the full fetch already landed.
+    /// Paint the launch's proved-current rows — after the early sidecar walk
+    /// when the paint depends on it (see below). Skipped when a newer reload
+    /// took over or the full fetch already landed.
     private func publishLaunchProvisional(
         _ launch: Task<[Contact]?, Never>,
         earlyWalk: EarlyProjectionWalk?,
@@ -969,9 +970,10 @@ public final class ContactsRepository: NSObject {
         notificationCenter.post(name: .contactsRepositoryProvisionalListDidChange, object: self)
     }
 
-    /// Write the People list's rows with the token read before the fetch that
-    /// produced them, off the main actor and in order. Only with full access;
-    /// a store with no change history (no token) never writes one.
+    /// Write the cache's rows (every contact, as `ContactListSnapshot.Row`)
+    /// with the token read before the fetch that produced them, off the main
+    /// actor and in order. Only with full access; a store with no change
+    /// history (no token) never writes one.
     private func saveListSnapshot(historyToken: Data?) {
         guard let listCache, let historyToken else { return }
         let contacts = contacts
@@ -4509,7 +4511,7 @@ public final class ContactsRepository: NSObject {
                 FavoriteListItem(
                     id: FavoriteListItem.ID(favorite.stableID),
                     kind: favorite.kind,
-                    contact: provisional?.contact(guessWhoID: favorite.id) ?? contact(guessWhoID: favorite.id)
+                    contact: contact(guessWhoID: favorite.id) ?? provisional?.contact(guessWhoID: favorite.id)
                 )
             case .event:
                 FavoriteListItem(
