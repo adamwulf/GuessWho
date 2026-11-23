@@ -113,6 +113,15 @@ def parse_run(path):
     for key, value in counts.items():
         metrics[f"count: {key}"] = value
     metrics["list: all snapshots build+apply ms"] = snapshot_ms
+    # App-attributable times: from the app's first code (AppDelegate.init),
+    # which excludes the simulator's dyld_sim launch-closure work before it.
+    init = metrics.get("milestone: app_delegate_init (ms since process start)")
+    frame = metrics.get("milestone: contacts_list_first_populated_frame (ms since process start)")
+    thumbs = metrics.get("photos: visible thumbnails ready (ms since process start)")
+    if init is not None and frame is not None:
+        metrics["derived: app init -> first populated frame ms"] = frame - init
+    if init is not None and thumbs is not None:
+        metrics["derived: app init -> visible thumbnails ready ms"] = thumbs - init
     return metrics
 
 
