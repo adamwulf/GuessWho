@@ -1067,6 +1067,12 @@ public final class ContactsRepository: NSObject {
         return listCache.thumbnailSeed(forKey: id.effectiveID)
     }
 
+    /// Whether `storeListThumbnailSeed` writes right now: this launch has seen
+    /// full Contacts access and not since lost it.
+    public var acceptsListThumbnailSeeds: Bool {
+        listCache != nil && listCacheState.seedWritesAllowed
+    }
+
     /// Remember `imageData` as this row's seed thumbnail for the next launch.
     /// Written in the background; identical bytes only refresh the entry.
     /// Only once this launch has seen full Contacts access (and not since

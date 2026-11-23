@@ -38,6 +38,9 @@ and replaces the cached rows. Design, privacy review and measurements:
   never reads or writes the cache, and wipes it. Seed writes wait until this
   launch has seen full access (`seedWritesAllowed`) and stop when a save finds
   it gone.
+- **A paint that needs the sidecar walk waits for it.** Under a time sort or
+  a Linked filter the cached rows paint only with the early walk's timestamps
+  and links; if that walk isn't usable, there is no cached paint that launch.
 - **Seeds need a replayed delta.** A launch keeps its seed photos only when it
   replayed the change history (outcome `used`); every other outcome, and a
   history reset while running, deletes them. Each snapshot save prunes seeds to

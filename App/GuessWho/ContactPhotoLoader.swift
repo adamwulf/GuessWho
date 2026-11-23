@@ -219,6 +219,11 @@ final class ContactPhotoLoader {
     /// repository writes it only when the bytes changed), or remove the seed
     /// when there is no photo. Once per contact per cache generation.
     private func settleLaunchSeed(_ image: UIImage?, for id: ContactID) {
+        if image != nil {
+            // Not yet writable (full access not confirmed this launch): leave
+            // it unsettled, so a later request for this row saves it then.
+            guard repository.acceptsListThumbnailSeeds else { return }
+        }
         guard settledSeeds.insert(id).inserted else { return }
         guard let image else {
             repository.removeListThumbnailSeed(for: id)

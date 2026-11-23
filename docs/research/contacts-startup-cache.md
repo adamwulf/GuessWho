@@ -162,9 +162,10 @@ exact duplicates from Contacts' enumeration order to identifier order.)
 
 | Trigger | Effect |
 |---|---|
-| no snapshot (first launch, after a wipe) | uncached path |
+| no snapshot (first launch, after a wipe) | uncached; wipe seeds |
 | access not full (denied, restricted, not determined, **limited**) | uncached; wipe snapshot + seeds |
-| bad magic, schema version, length, hash, or malformed payload | uncached; wipe snapshot |
+| bad magic, schema version, length, hash, or malformed payload | uncached; wipe snapshot + seeds |
+| time sort or Linked filter, and the sidecar walk isn't usable (a sidecar write or change since it began) | no cached paint (it would misorder or show the wrong rows); the fetch paints as before |
 | Contacts accounts changed (an account signed in or out) | uncached; wipe snapshot + seeds |
 | iCloud account changed (signed out, other Apple ID) | uncached; wipe snapshot + seeds |
 | history says DropEverything (expired token, truncated history, database reset) | uncached; wipe snapshot + seeds |
