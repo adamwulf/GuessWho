@@ -614,10 +614,15 @@ struct StartupLoadBatchingTests {
         let repository = ContactsRepository(contacts: store, sync: sync, notificationCenter: NotificationCenter())
         await repository.reload()
 
+        // The comparator on whole contacts, with the Contacts-identifier
+        // tie-break the contact list cache added (so identically named
+        // contacts order the same however they arrive).
         func oldNameOrdered(_ lhs: Contact, _ rhs: Contact, _ key: KeyPath<Contact, String>) -> Bool {
             let primary = lhs[keyPath: key].localizedCaseInsensitiveCompare(rhs[keyPath: key])
             if primary != .orderedSame { return primary == .orderedAscending }
-            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+            let display = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if display != .orderedSame { return display == .orderedAscending }
+            return lhs.localID < rhs.localID
         }
         func viewed(_ contact: Contact) -> Date {
             SidecarKey.forContact(contact).flatMap { stamps[$0.id] } ?? .distantPast

@@ -68,6 +68,16 @@ final class ContactsListViewController: UIViewController {
     /// `reloadObserver`.
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
+    /// Observes `.contactsRepositoryProvisionalListDidChange`: the launch's
+    /// cached rows, painted before the full fetch lands. Same
+    /// `nonisolated(unsafe)` rationale as `reloadObserver`.
+    private nonisolated(unsafe) var provisionalObserver: NSObjectProtocol?
+
+    /// Whether this list has recorded the first frame of rows from the full
+    /// fetch (`contacts_list_first_loaded_frame`), which differs from the
+    /// first populated frame when the cached rows painted first.
+    private var hasRecordedFirstLoadedFrame = false
+
     private var prefetchTasks: [ContactID: Task<Void, Never>] = [:]
 
     /// Selection ORDER only — the table view stays the source of truth for which
@@ -116,6 +126,9 @@ final class ContactsListViewController: UIViewController {
         if let favoritesObserver {
             NotificationCenter.default.removeObserver(favoritesObserver)
         }
+        if let provisionalObserver {
+            NotificationCenter.default.removeObserver(provisionalObserver)
+        }
     }
 
     override func viewDidLoad() {
@@ -141,6 +154,7 @@ final class ContactsListViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         applyPendingSelection()
+        recordFirstRowsIfVisible()
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -299,11 +313,14 @@ final class ContactsListViewController: UIViewController {
     private var sortBarButtonItem: UIBarButtonItem?
     private var filterBarButtonItem: UIBarButtonItem?
 
-    private func selectedContacts() -> [Contact] {
+    /// - Parameter includingCachedRows: true only to navigate; see
+    ///   `ContactMultiSelectionSupport.selectedContacts`.
+    private func selectedContacts(includingCachedRows: Bool = false) -> [Contact] {
         ContactMultiSelectionSupport.selectedContacts(
             in: tableView,
             repository: repository,
             recency: selectionRecency,
+            includingCachedRows: includingCachedRows,
             itemIdentifier: { [weak self] in self?.dataSource.itemIdentifier(for: $0) }
         )
     }
@@ -330,7 +347,7 @@ final class ContactsListViewController: UIViewController {
     )
 
     private func notifySelectionChanged(_ contacts: [Contact]? = nil) {
-        let contacts = contacts ?? selectedContacts()
+        let contacts = contacts ?? selectedContacts(includingCachedRows: true)
         if contacts.count == 1, let contact = contacts.first {
             didSelectContact(contact)
         } else if contacts.count > 1 {
@@ -386,7 +403,9 @@ final class ContactsListViewController: UIViewController {
             tableView: tableView
         ) { [weak self] tableView, indexPath, id in
             let cell = tableView.dequeueReusableCell(withIdentifier: CellID.contact.rawValue, for: indexPath)
-            guard let self, let contact = self.repository.contact(id: id) else { return cell }
+            // `listContact`: before the full fetch lands, a row painted from
+            // the launch cache renders from its cached values.
+            guard let self, let contact = self.repository.listContact(id: id) else { return cell }
             (cell as? ContactCell)?.configure(
                 with: contact,
                 photoLoader: self.photoLoader,
@@ -449,6 +468,20 @@ final class ContactsListViewController: UIViewController {
                 self?.reconfigureAllRows()
             }
         }
+
+        // The launch's cached rows (docs/research/contacts-startup-cache.md):
+        // paint them at once, without animation, as a first paint. The full
+        // fetch's `.contactsRepositoryDidReload` replaces them through the
+        // observer above; when nothing changed no row moves.
+        provisionalObserver = NotificationCenter.default.addObserver(
+            forName: .contactsRepositoryProvisionalListDidChange,
+            object: repository,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySnapshot(animated: false)
+            }
+        }
     }
 
     /// Re-run the cell provider for every row in the current snapshot so the
@@ -500,7 +533,7 @@ final class ContactsListViewController: UIViewController {
         let currentIDs = Set(snapshot.itemIdentifiers)
         let changed = currentIDs.filter { id in
             guard let previous = renderedContacts[id] else { return false }
-            return previous != repository.contact(id: id)
+            return previous != repository.listContact(id: id)
         }
         if !changed.isEmpty {
             snapshot.reconfigureItems(Array(changed))
@@ -511,7 +544,7 @@ final class ContactsListViewController: UIViewController {
         // time.
         var rendered: [ContactID: Contact] = [:]
         for id in currentIDs {
-            rendered[id] = repository.contact(id: id)
+            rendered[id] = repository.listContact(id: id)
         }
         renderedContacts = rendered
 
@@ -532,11 +565,17 @@ final class ContactsListViewController: UIViewController {
     /// commits it), the first frame with contacts on screen. They fire once
     /// per process, so they measure launch only when People is the launch
     /// screen; `openedBeforeContactsLoaded` in their context says which.
+    /// `cached` says whether those rows came from the launch cache; then
+    /// `contacts_list_first_loaded_frame` marks the first frame of rows from
+    /// the full fetch.
     private func recordStartupSnapshot(rows: Int, buildMs: Double, applyMs: Double, animated: Bool) {
+        let cached = repository.isShowingProvisionalContacts
         #if targetEnvironment(simulator)
-        if StartupBenchmark.isStartupBenchRun {
+        if StartupBenchmark.isMeasuring(.people) {
             Self.benchLog.info("bench list snapshot", [
+                "list": "people",
                 "rows": rows,
+                "cached": cached,
                 "buildMs": String(format: "%.1f", buildMs),
                 "applyMs": String(format: "%.1f", applyMs),
                 "animated": animated,
@@ -544,11 +583,34 @@ final class ContactsListViewController: UIViewController {
             ])
         }
         #endif
-        guard rows > 0, !hasRecordedFirstPopulatedFrame, viewIfLoaded?.window != nil else { return }
-        hasRecordedFirstPopulatedFrame = true
+        lastStartupSnapshot = (rows, buildMs, applyMs, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// The last applied snapshot's figures, for `recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, buildMs: Double, applyMs: Double, cached: Bool)?
+
+    /// Records the first-rows milestones once rows are applied AND the list is
+    /// in a window, whichever comes last: the launch cache's rows can be
+    /// applied while the list is still being built, before it has a window, so
+    /// this also runs from `viewDidLayoutSubviews`.
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.rows > 0, viewIfLoaded?.window != nil else { return }
+        let (rows, buildMs, applyMs, cached) = snapshot
         let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        if !cached, !hasRecordedFirstLoadedFrame {
+            hasRecordedFirstLoadedFrame = true
+            DispatchQueue.main.async {
+                StartupMilestone.record("contacts_list_first_loaded_frame", [
+                    "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+                ])
+            }
+        }
+        guard !hasRecordedFirstPopulatedFrame else { return }
+        hasRecordedFirstPopulatedFrame = true
         StartupMilestone.record("contacts_list_first_snapshot", [
             "rows": "\(rows)",
+            "cached": "\(cached)",
             "buildMs": String(format: "%.1f", buildMs),
             "applyMs": String(format: "%.1f", applyMs),
             "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
@@ -559,10 +621,11 @@ final class ContactsListViewController: UIViewController {
                 .compactMap { self.dataSource.itemIdentifier(for: $0) }
             StartupMilestone.record("contacts_list_first_populated_frame", [
                 "visibleRows": "\(visibleIDs.count)",
+                "cached": "\(cached)",
                 "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
             ])
             #if targetEnvironment(simulator)
-            if StartupBenchmark.isStartupBenchRun {
+            if StartupBenchmark.isMeasuring(.people) {
                 StartupBenchmark.measurePhotos(
                     visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
             }
@@ -666,7 +729,7 @@ extension ContactsListViewController: UITableViewDataSourcePrefetching {
                   prefetchTasks[id] == nil,
                   photoLoader.cachedImage(for: id, kind: .thumbnail) == nil else { continue }
             prefetchTasks[id] = Task { [weak self, photoLoader] in
-                _ = await photoLoader.image(for: id, kind: .thumbnail)
+                _ = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     self?.prefetchTasks[id] = nil
                 }
@@ -898,15 +961,20 @@ private final class ContactCell: UITableViewCell {
         let id = contact.contactID
         representedID = id
         iconView.contentMode = .scaleAspectFill
-        iconView.image = ContactAvatarImage.placeholder(for: contact, diameter: 28)
+        let placeholder = ContactAvatarImage.placeholder(for: contact, diameter: 28)
         if let cached = photoLoader.cachedImage(for: id, kind: .thumbnail) {
             iconView.image = cached
         } else {
+            // The launch cache's seed photo, if this row has one, stands in
+            // until the live photo answers (docs/research/contacts-startup-cache.md).
+            iconView.image = photoLoader.seedThumbnail(for: id) ?? placeholder
             photoTask = Task { [weak self, photoLoader] in
-                guard let image = await photoLoader.image(for: id, kind: .thumbnail) else { return }
+                let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     guard self?.representedID == id else { return }
-                    self?.iconView.image = image
+                    // A "no photo" answer has dropped the seed, so the initials
+                    // show; a failed load keeps the seed until a real answer.
+                    self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                 }
             }
         }

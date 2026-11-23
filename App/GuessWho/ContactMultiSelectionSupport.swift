@@ -47,14 +47,19 @@ enum ContactMultiSelectionSupport {
         return recency.order(inListOrder)
     }
 
+    /// - Parameter includingCachedRows: a list painted from the launch's
+    ///   cached rows passes true so a row picked before the full fetch lands
+    ///   still opens (the card waits for the fetch before showing anything).
+    ///   Only for navigation: those rows' contacts carry only a row's values.
     static func selectedContacts(
         in tableView: UITableView,
         repository: ContactsRepository,
         recency: RecencyTracker,
+        includingCachedRows: Bool = false,
         itemIdentifier: (IndexPath) -> ContactID?
     ) -> [Contact] {
         selectedIDs(in: tableView, recency: recency, itemIdentifier: itemIdentifier)
-            .compactMap { repository.contact(id: $0) }
+            .compactMap { includingCachedRows ? repository.listContact(id: $0) : repository.contact(id: $0) }
     }
 }
 

@@ -1,5 +1,6 @@
 import UIKit
 import EventKit
+import GuessWhoLogging
 import GuessWhoSync
 
 /// UIKit Favorites list for the Catalyst 3-column shell. Single-section
@@ -54,6 +55,8 @@ final class FavoritesListViewController: UIViewController {
     private nonisolated(unsafe) var eventsChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var favoritesChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var guidesChangedObserver: NSObjectProtocol?
+    /// The launch's cached contact rows (docs/research/contacts-startup-cache.md).
+    private nonisolated(unsafe) var provisionalObserver: NSObjectProtocol?
 
     /// Coalesces the resolver's per-place repository reloads. Re-projecting
     /// Favorites resolves every event through a synchronous sidecar read, so
@@ -61,6 +64,15 @@ final class FavoritesListViewController: UIViewController {
     /// main actor while large guides load.
     private var pendingGuidesSnapshot: Task<Void, Never>?
     private static let guidesSnapshotDebounce: Duration = .milliseconds(300)
+
+    /// First-rows launch milestones — see `recordStartupSnapshot(items:)`.
+    private var hasRecordedFirstPopulatedFrame = false
+    private var hasRecordedFirstLoadedFrame = false
+    private var openedBeforeContactsLoaded = false
+
+    #if targetEnvironment(simulator)
+    private static let benchLog = GuessWhoLog.logger("app.startup-bench")
+    #endif
 
     init(
         store: FavoritesListStore,
@@ -90,12 +102,14 @@ final class FavoritesListViewController: UIViewController {
         if let eventsChangedObserver { center.removeObserver(eventsChangedObserver) }
         if let favoritesChangedObserver { center.removeObserver(favoritesChangedObserver) }
         if let guidesChangedObserver { center.removeObserver(guidesChangedObserver) }
+        if let provisionalObserver { center.removeObserver(provisionalObserver) }
         pendingGuidesSnapshot?.cancel()
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        openedBeforeContactsLoaded = !repository.hasCompletedInitialLoad
 
         configureTableView()
         configureEmptyState()
@@ -126,6 +140,23 @@ final class FavoritesListViewController: UIViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         deselectSelectedTableRowOnNavigationReturn(in: tableView, animated: animated)
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        deferredSelection?.cancel()
+        deferredSelection = nil
+    }
+
+    /// A department favorite picked while the launch cache's rows show, waiting
+    /// to open until the full fetch lands. See `tableView(_:didSelectRowAt:)`.
+    private var deferredSelection: Task<Void, Never>?
+
+    /// Rows applied before the list had a window (the launch cache's) are
+    /// recorded once it does.
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        recordFirstRowsIfVisible()
     }
 
     // MARK: - Table view
@@ -274,6 +305,20 @@ final class FavoritesListViewController: UIViewController {
                 self?.scheduleGuidesSnapshot()
             }
         }
+
+        // The launch's cached contact rows: contact and department favorites
+        // resolve against them until the full fetch lands, so the default
+        // launch screen shows names and photos at once. The full fetch's
+        // `.contactsRepositoryDidReload` (above) re-resolves every row.
+        provisionalObserver = center.addObserver(
+            forName: .contactsRepositoryProvisionalListDidChange,
+            object: repository,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySnapshot(animated: false)
+            }
+        }
     }
 
     private func scheduleGuidesSnapshot() {
@@ -301,7 +346,8 @@ final class FavoritesListViewController: UIViewController {
             },
             place: { [guidesRepository] uuid in
                 UUID(uuidString: uuid).flatMap { guidesRepository.place(id: $0) }
-            }
+            },
+            includingProvisionalContacts: true
         )
 
         var byID: [FavoriteListItem.ID: FavoriteListItem] = [:]
@@ -335,6 +381,79 @@ final class FavoritesListViewController: UIViewController {
         dataSource.apply(snapshot, animatingDifferences: animated)
 
         emptyLabel.isHidden = !items.isEmpty
+        recordStartupSnapshot(items: items)
+    }
+
+    /// Favorites' first-rows launch milestones. Its rows exist before Contacts
+    /// answers — a contact favorite reads "Unavailable" until then — so the
+    /// milestone is the first applied snapshot in which every contact favorite
+    /// resolved: the first frame that shows the user's people by name. Fires
+    /// once per process; `openedBeforeContactsLoaded` says whether it measured
+    /// launch (see `ContactsListViewController.recordStartupSnapshot`).
+    private func recordStartupSnapshot(items: [FavoriteListItem]) {
+        let contactItems = items.filter { $0.kind == .contact }
+        let resolved = contactItems.filter { $0.contact != nil }.count
+        let cached = repository.isShowingProvisionalContacts
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.isMeasuring(.favorites) {
+            Self.benchLog.info("bench list snapshot", [
+                "list": "favorites",
+                "rows": items.count,
+                "contactRows": contactItems.count,
+                "resolvedContactRows": resolved,
+                "cached": cached,
+                "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
+            ])
+        }
+        #endif
+        lastStartupSnapshot = (items.count, resolved == contactItems.count ? resolved : 0, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// The last applied snapshot's figures; `resolvedContacts` is zero while
+    /// any contact favorite is unresolved. See
+    /// `ContactsListViewController.recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, resolvedContacts: Int, cached: Bool)?
+
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.resolvedContacts > 0,
+              viewIfLoaded?.window != nil else { return }
+        let (rows, resolved, cached) = snapshot
+        let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        if !cached, !hasRecordedFirstLoadedFrame {
+            hasRecordedFirstLoadedFrame = true
+            DispatchQueue.main.async {
+                StartupMilestone.record("favorites_list_first_loaded_frame", [
+                    "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+                ])
+            }
+        }
+        guard !hasRecordedFirstPopulatedFrame else { return }
+        hasRecordedFirstPopulatedFrame = true
+        StartupMilestone.record("favorites_list_first_snapshot", [
+            "rows": "\(rows)",
+            "contactRows": "\(resolved)",
+            "cached": "\(cached)",
+            "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+        ])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let visibleIDs = (self.tableView.indexPathsForVisibleRows ?? []).compactMap { indexPath in
+                self.dataSource.itemIdentifier(for: indexPath).flatMap { self.favoriteItemsByID[$0]?.contact?.contactID }
+            }
+            StartupMilestone.record("favorites_list_first_populated_frame", [
+                "visibleRows": "\(self.tableView.indexPathsForVisibleRows?.count ?? 0)",
+                "visibleContacts": "\(visibleIDs.count)",
+                "cached": "\(cached)",
+                "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+            ])
+            #if targetEnvironment(simulator)
+            if StartupBenchmark.isMeasuring(.favorites) {
+                StartupBenchmark.measurePhotos(
+                    visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
+            }
+            #endif
+        }
     }
 
     /// The row context menu, routed by kind through `FavoriteContextMenuRouter`.
@@ -366,6 +485,10 @@ final class FavoritesListViewController: UIViewController {
 
 extension FavoritesListViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        // Any new pick replaces a department opening still waiting on the
+        // launch's full fetch.
+        deferredSelection?.cancel()
+        deferredSelection = nil
         guard let itemID = dataSource.itemIdentifier(for: indexPath),
               let item = favoriteItemsByID[itemID] else { return }
         switch item.kind {
@@ -390,7 +513,21 @@ extension FavoritesListViewController: UITableViewDelegate {
                 didSelectPlace(place)
             }
         case .department:
-            if let department = item.department {
+            if repository.isShowingProvisionalContacts {
+                // Painted from the launch cache: the members list reads the
+                // full cache, so open it once the full fetch lands (well under
+                // a second), resolved again from that data. One at a time: a
+                // later pick, or leaving the list, cancels it.
+                deferredSelection = Task { [weak self] in
+                    guard let self else { return }
+                    await self.repository.waitUntilInitialLoadCompletes()
+                    guard !Task.isCancelled,
+                          let favorite = self.store.items.first(where: { $0.matches(itemID) }),
+                          let department = self.repository.favoriteListItems(
+                              from: [favorite], event: { _ in nil }).first?.department else { return }
+                    self.didSelectDepartment(department)
+                }
+            } else if let department = item.department {
                 didSelectDepartment(department)
             }
         }
@@ -470,7 +607,7 @@ extension FavoritesListViewController: UITableViewDataSourcePrefetching {
             guard prefetchTasks[id] == nil,
                   photoLoader.cachedImage(for: id, kind: .thumbnail) == nil else { continue }
             prefetchTasks[id] = Task { [weak self, photoLoader] in
-                _ = await photoLoader.image(for: id, kind: .thumbnail)
+                _ = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     self?.prefetchTasks[id] = nil
                 }
@@ -693,15 +830,18 @@ private final class FavoriteCell: UITableViewCell {
                 let id = contact.contactID
                 representedContactID = id
                 iconView.contentMode = .scaleAspectFill
-                iconView.image = ContactAvatarImage.placeholder(for: contact, diameter: 24)
+                let placeholder = ContactAvatarImage.placeholder(for: contact, diameter: 24)
                 if let cached = photoLoader.cachedImage(for: id, kind: .thumbnail) {
                     iconView.image = cached
                 } else {
+                    // A launch-cache seed photo stands in until the live photo
+                    // answers — see `ContactsListViewController`'s cell.
+                    iconView.image = photoLoader.seedThumbnail(for: id) ?? placeholder
                     photoTask = Task { [weak self, photoLoader] in
-                        guard let image = await photoLoader.image(for: id, kind: .thumbnail) else { return }
+                        let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                         await MainActor.run {
                             guard self?.representedContactID == id else { return }
-                            self?.iconView.image = image
+                            self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                         }
                     }
                 }

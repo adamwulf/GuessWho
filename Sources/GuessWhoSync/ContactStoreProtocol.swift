@@ -122,6 +122,103 @@ public protocol ContactStoreProtocol: Actor {
     /// forgot to override it would inherit that cost silently, which is the
     /// failure mode we are trying to prevent. Every conformer states its answer.
     func fetchMemberLocalIDs(ofGroup groupLocalID: String) async throws -> [String]
+
+    // MARK: - Contact list startup cache
+    //
+    // See docs/research/contacts-startup-cache.md. The defaults below opt a
+    // store out of the cache: no token is captured, so no snapshot is ever
+    // saved, and no snapshot history can be read, so the launch takes the
+    // uncached path exactly as before.
+
+    /// Contacts permission with limited access kept apart from full access
+    /// (`contactsAuthorizationStatus()` collapses the two). The cache is read
+    /// and written only with `.full`.
+    func contactsAccessLevel() async -> ContactsAccessLevel
+
+    /// `fetchAll()` plus the change-history token read immediately before
+    /// the enumeration, on the same serial path, so every change before the
+    /// token is in the returned contacts. Shares `fetchAll()`'s single-flight
+    /// where the store has one.
+    func fetchAllWithHistoryToken() async throws -> ContactFetchResult
+
+    /// The launch reload's fetch: `fetchAllWithHistoryToken()`, except that a
+    /// store with a single-flight may hand back the launch prefetch's result
+    /// when that fetch finished before this call, alone, with no store change
+    /// signalled since it began. Used once, by the first reload.
+    func fetchAllForLaunch() async throws -> ContactFetchResult
+
+    /// The change history since `token`, for proving a cached list current.
+    /// Unlike `changes(since:)` it INCLUDES GuessWho's own writes: the cache
+    /// predates them, so they must replay. `requiresFullReload` means the
+    /// token can't be honored (expired, truncated, database reset).
+    ///
+    /// This and the two `listSnapshot…` reads below are the launch proof's
+    /// Contacts reads. They run BESIDE the launch's full fetch, never queued
+    /// behind it or ahead of it: the cached rows paint only if the proof
+    /// finishes first, and the full fetch must not wait for them.
+    func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet
+
+    /// `fetchSources()` for the launch proof (see `listSnapshotChanges`).
+    func listSnapshotSources() async throws -> [ContactSource]
+
+    /// `fetch(localIDs:)` for the launch proof (see `listSnapshotChanges`).
+    func listSnapshotContacts(localIDs: [String]) async throws -> [String: Contact]
+}
+
+/// Contacts permission, with limited access distinct from full access.
+public enum ContactsAccessLevel: Sendable, Equatable {
+    case full
+    case limited
+    case denied
+    case restricted
+    case notDetermined
+}
+
+/// One full fetch and the change-history token read just before it.
+public struct ContactFetchResult: Sendable {
+    public var contacts: [Contact]
+    /// Nil when the store has no change history to anchor to.
+    public var historyToken: Data?
+
+    public init(contacts: [Contact], historyToken: Data?) {
+        self.contacts = contacts
+        self.historyToken = historyToken
+    }
+}
+
+/// Defaults for stores without a change history: no token, no snapshot delta.
+/// Each keeps that store's behavior exactly as before the cache existed.
+public extension ContactStoreProtocol {
+    func contactsAccessLevel() async -> ContactsAccessLevel {
+        switch await contactsAuthorizationStatus() {
+        case .authorized: return .full
+        case .denied: return .denied
+        case .restricted: return .restricted
+        case .notDetermined: return .notDetermined
+        }
+    }
+
+    func fetchAllWithHistoryToken() async throws -> ContactFetchResult {
+        ContactFetchResult(contacts: try await fetchAll(), historyToken: nil)
+    }
+
+    func fetchAllForLaunch() async throws -> ContactFetchResult {
+        try await fetchAllWithHistoryToken()
+    }
+
+    func listSnapshotChanges(since token: Data) async throws -> ContactChangeSet {
+        ContactChangeSet(changes: [], newToken: token, requiresFullReload: true)
+    }
+
+    /// A store with no separate launch path reads its accounts as usual.
+    func listSnapshotSources() async throws -> [ContactSource] {
+        try await fetchSources()
+    }
+
+    /// A store with no separate launch path reads the records as usual.
+    func listSnapshotContacts(localIDs: [String]) async throws -> [String: Contact] {
+        try await fetch(localIDs: localIDs)
+    }
 }
 
 /// Test and feature-specific stores that do not model Contacts accounts behave

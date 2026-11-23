@@ -21,17 +21,44 @@ import UniformTypeIdentifiers
 ///   refuses to run unless the simulator's own UDID equals `udid` and its
 ///   device name starts with `GuessWho-StartupBench`, so it can only ever
 ///   touch a dedicated benchmark simulator.
-/// * `--startup-bench` opens the iPhone shell on the People tab (so the
-///   contacts list is the first screen) and, once the list first shows rows,
-///   measures how long the visible rows' thumbnails take, then the per-photo
-///   cost of thumbnail and full-size loads. Results are `app.startup-bench`
-///   log lines.
+/// * `--startup-bench` opens the iPhone shell on the People tab (or the tab
+///   `--bench-tab favorites|people|organizations` names) and, once that list
+///   first shows its rows, measures how long the visible rows' thumbnails
+///   take, then the per-photo cost of thumbnail and full-size loads. Results
+///   are `app.startup-bench` log lines.
 enum StartupBenchmark {
     static let deviceNamePrefix = "GuessWho-StartupBench"
     private static let log = GuessWhoLog.logger("app.startup-bench")
 
     static var isStartupBenchRun: Bool {
         ProcessInfo.processInfo.arguments.contains("--startup-bench")
+    }
+
+    /// The list a `--startup-bench` run opens on and measures:
+    /// `--bench-tab favorites|people|organizations`, People when absent.
+    static var launchTab: SidebarTab {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "--bench-tab"), index + 1 < arguments.count else {
+            return .people
+        }
+        switch arguments[index + 1] {
+        case "favorites": return .favorites
+        case "organizations": return .organizations
+        default: return .people
+        }
+    }
+
+    /// Whether this run measures `tab`'s list.
+    static func isMeasuring(_ tab: SidebarTab) -> Bool {
+        isStartupBenchRun && launchTab == tab
+    }
+
+    /// `--bench-no-list-cache`: this benchmark launch runs without the contact
+    /// list cache (no proof, no cached paint, no snapshot write), so one build
+    /// measures the launch with and without it. The files on disk are left as
+    /// they are for the next launch.
+    static var disablesContactListCache: Bool {
+        isStartupBenchRun && ProcessInfo.processInfo.arguments.contains("--bench-no-list-cache")
     }
 
     struct SeedRequest {
@@ -357,22 +384,60 @@ enum StartupBenchmark {
         photoLoader: ContactPhotoLoader,
         repository: ContactsRepository
     ) {
-        Task { @MainActor in
-            let started = DispatchTime.now().uptimeNanoseconds
-            var loaded = 0
-            // All loads start at once, as the cells' own loads do.
-            let loads = visibleIDs.map { id in
-                Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
-            }
-            for load in loads {
-                if await load.value { loaded += 1 }
-            }
+        // Painted from the launch cache: the cells read their seed photos
+        // synchronously while being configured for this very frame, so the
+        // photos on screen now are the seeds in memory, counted right here.
+        // The live ones are measured once the full fetch lands (below).
+        let paintedFromCache = repository.isShowingProvisionalContacts
+        if paintedFromCache {
+            let seeded = visibleIDs.filter { photoLoader.seedThumbnail(for: $0) != nil }.count
+            let withPhotoFlag = visibleIDs.filter { repository.listContact(id: $0)?.imageDataAvailable == true }.count
             log.info("bench visible thumbnails ready", [
+                "list": "\(launchTab)",
                 "visibleRows": visibleIDs.count,
-                "withPhoto": loaded,
-                "durationMs": LoadTiming.milliseconds(since: started),
+                "withPhoto": seeded,
+                "rowsFlaggedWithPhoto": withPhotoFlag,
+                "fromCache": true,
+                "durationMs": 0,
                 "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
             ])
+        }
+        Task { @MainActor in
+            if !paintedFromCache {
+                let started = DispatchTime.now().uptimeNanoseconds
+                var loaded = 0
+                // All loads start at once, as the cells' own loads do.
+                let loads = visibleIDs.map { id in
+                    Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
+                }
+                for load in loads {
+                    if await load.value { loaded += 1 }
+                }
+                log.info("bench visible thumbnails ready", [
+                    "list": "\(launchTab)",
+                    "visibleRows": visibleIDs.count,
+                    "withPhoto": loaded,
+                    "fromCache": false,
+                    "durationMs": LoadTiming.milliseconds(since: started),
+                    "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
+                ])
+            }
+            if paintedFromCache {
+                await repository.waitUntilInitialLoadCompletes()
+                var live = 0
+                let liveLoads = visibleIDs.map { id in
+                    Task { @MainActor in await photoLoader.image(for: id, kind: .thumbnail) != nil }
+                }
+                for load in liveLoads {
+                    if await load.value { live += 1 }
+                }
+                log.info("bench visible thumbnails verified", [
+                    "list": "\(launchTab)",
+                    "visibleRows": visibleIDs.count,
+                    "withPhoto": live,
+                    "sinceProcessStartMs": StartupMilestone.millisecondsSinceProcessStart(),
+                ])
+            }
 
             let sample = repository.contacts.filter(\.imageDataAvailable).prefix(10).map(\.contactID)
             for kind in [ContactPhotoKind.thumbnail, .fullSize] {
@@ -402,6 +467,7 @@ enum StartupBenchmark {
             if isFetchExperimentRun {
                 await runFetchExperiments()
             }
+            if isHistoryExperimentRun { await runHistoryExperiments() }
             finish("complete")
         }
     }
@@ -424,7 +490,7 @@ enum StartupBenchmark {
     static func armTimeout() {
         guard isStartupBenchRun else { return }
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(isFetchExperimentRun ? 120 : 45))
+            try? await Task.sleep(for: .seconds(isFetchExperimentRun || isHistoryExperimentRun ? 120 : 45))
             finish("timeout")
         }
     }

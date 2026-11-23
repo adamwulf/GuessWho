@@ -1,4 +1,5 @@
 import UIKit
+import GuessWhoLogging
 import GuessWhoSync
 
 /// UIKit Organizations list for the Catalyst 3-column shell. Mirrors
@@ -62,6 +63,10 @@ final class OrganizationsListViewController: UIViewController {
     /// `reloadObserver`.
     private nonisolated(unsafe) var favoritesObserver: NSObjectProtocol?
 
+    /// See `ContactsListViewController.provisionalObserver`.
+    private nonisolated(unsafe) var provisionalObserver: NSObjectProtocol?
+    private var hasRecordedFirstLoadedFrame = false
+
     private var prefetchTasks: [ContactID: Task<Void, Never>] = [:]
 
     /// Selection ORDER only — see `ContactsListViewController.selectionRecency`.
@@ -69,6 +74,15 @@ final class OrganizationsListViewController: UIViewController {
 
     /// See `ContactsListViewController.pendingSelection`.
     private let pendingSelection = PendingRowSelection<ContactID>()
+
+    /// First-rows launch milestones — see
+    /// `ContactsListViewController.hasRecordedFirstPopulatedFrame`.
+    private var hasRecordedFirstPopulatedFrame = false
+    private var openedBeforeContactsLoaded = false
+
+    #if targetEnvironment(simulator)
+    private static let benchLog = GuessWhoLog.logger("app.startup-bench")
+    #endif
 
     init(
         repository: ContactsRepository,
@@ -94,11 +108,15 @@ final class OrganizationsListViewController: UIViewController {
         if let favoritesObserver {
             NotificationCenter.default.removeObserver(favoritesObserver)
         }
+        if let provisionalObserver {
+            NotificationCenter.default.removeObserver(provisionalObserver)
+        }
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+        openedBeforeContactsLoaded = !repository.hasCompletedInitialLoad
 
         configureTableView()
         configureSearch()
@@ -113,12 +131,24 @@ final class OrganizationsListViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         applyPendingSelection()
+        recordFirstRowsIfVisible()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         deselectSelectedTableRowOnNavigationReturn(in: tableView, animated: animated)
     }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        deferredSelection?.cancel()
+        deferredSelection = nil
+    }
+
+    /// A phantom organization picked while the launch cache's rows show,
+    /// waiting to open until the full fetch lands. See
+    /// `tableView(_:didSelectRowAt:)`.
+    private var deferredSelection: Task<Void, Never>?
 
     // MARK: - Programmatic selection
 
@@ -212,11 +242,14 @@ final class OrganizationsListViewController: UIViewController {
     private var sortBarButtonItem: UIBarButtonItem?
     private var filterBarButtonItem: UIBarButtonItem?
 
-    private func selectedContacts() -> [Contact] {
+    /// - Parameter includingCachedRows: true only to navigate; see
+    ///   `ContactMultiSelectionSupport.selectedContacts`.
+    private func selectedContacts(includingCachedRows: Bool = false) -> [Contact] {
         ContactMultiSelectionSupport.selectedContacts(
             in: tableView,
             repository: repository,
             recency: selectionRecency,
+            includingCachedRows: includingCachedRows,
             // Only real records are contacts — a `.phantom` row has no ContactID,
             // so it never joins a multi-selection or an "Add to Group" action.
             itemIdentifier: { [weak self] indexPath in self?.recordID(at: indexPath) }
@@ -253,7 +286,7 @@ final class OrganizationsListViewController: UIViewController {
     )
 
     private func notifySelectionChanged(_ contacts: [Contact]? = nil) {
-        let contacts = contacts ?? selectedContacts()
+        let contacts = contacts ?? selectedContacts(includingCachedRows: true)
         if contacts.count == 1, let contact = contacts.first {
             didSelectContact(contact)
         } else if contacts.count > 1 {
@@ -309,7 +342,9 @@ final class OrganizationsListViewController: UIViewController {
             guard let self, let orgCell = cell as? OrganizationCell else { return cell }
             switch row {
             case .record(let id):
-                guard let contact = self.repository.contact(id: id) else { return cell }
+                // `listContact`: a row painted from the launch cache renders
+                // from its cached values until the full fetch lands.
+                guard let contact = self.repository.listContact(id: id) else { return cell }
                 orgCell.configure(
                     with: contact,
                     photoLoader: self.photoLoader,
@@ -357,6 +392,17 @@ final class OrganizationsListViewController: UIViewController {
                 self?.reconfigureAllRows()
             }
         }
+
+        // The launch's cached rows (see `ContactsListViewController`).
+        provisionalObserver = NotificationCenter.default.addObserver(
+            forName: .contactsRepositoryProvisionalListDidChange,
+            object: repository,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySnapshot(animated: false)
+            }
+        }
     }
 
     /// Re-run the cell provider for every row in the current snapshot so the
@@ -369,6 +415,7 @@ final class OrganizationsListViewController: UIViewController {
     }
 
     private func applySnapshot(animated: Bool) {
+        let buildStartedAt = DispatchTime.now().uptimeNanoseconds
         let sections = repository.organizationRowSectionIDs
         sectionLetters = sections.map { $0.0 }
         // Cache the phantom set for this snapshot so the cell provider and the
@@ -411,7 +458,7 @@ final class OrganizationsListViewController: UIViewController {
         var changed: [OrganizationRow] = []
         for case .record(let id) in currentRows {
             guard let previous = renderedContacts[id] else { continue }
-            if previous != repository.contact(id: id) { changed.append(.record(id)) }
+            if previous != repository.listContact(id: id) { changed.append(.record(id)) }
         }
         if !changed.isEmpty {
             snapshot.reconfigureItems(changed)
@@ -419,15 +466,83 @@ final class OrganizationsListViewController: UIViewController {
 
         var rendered: [ContactID: Contact] = [:]
         for case .record(let id) in currentRows {
-            rendered[id] = repository.contact(id: id)
+            rendered[id] = repository.listContact(id: id)
         }
         renderedContacts = rendered
 
+        let buildMs = LoadTiming.milliseconds(since: buildStartedAt)
+        let applyStartedAt = DispatchTime.now().uptimeNanoseconds
         dataSource.apply(snapshot, animatingDifferences: animated) { [weak self] in
             self?.applyPendingSelection()
         }
+        recordStartupSnapshot(rows: snapshot.numberOfItems, buildMs: buildMs,
+                              applyMs: LoadTiming.milliseconds(since: applyStartedAt), animated: animated)
 
         updateEmptyState()
+    }
+
+    /// The Organizations list's first-rows milestones; see
+    /// `ContactsListViewController.recordStartupSnapshot`.
+    private func recordStartupSnapshot(rows: Int, buildMs: Double, applyMs: Double, animated: Bool) {
+        let cached = repository.isShowingProvisionalContacts
+        #if targetEnvironment(simulator)
+        if StartupBenchmark.isMeasuring(.organizations) {
+            Self.benchLog.info("bench list snapshot", [
+                "list": "organizations",
+                "rows": rows,
+                "cached": cached,
+                "buildMs": String(format: "%.1f", buildMs),
+                "applyMs": String(format: "%.1f", applyMs),
+                "animated": animated,
+                "sinceProcessStartMs": String(format: "%.1f", StartupMilestone.millisecondsSinceProcessStart()),
+            ])
+        }
+        #endif
+        lastStartupSnapshot = (rows, buildMs, applyMs, cached)
+        recordFirstRowsIfVisible()
+    }
+
+    /// See `ContactsListViewController.recordFirstRowsIfVisible()`.
+    private var lastStartupSnapshot: (rows: Int, buildMs: Double, applyMs: Double, cached: Bool)?
+
+    private func recordFirstRowsIfVisible() {
+        guard let snapshot = lastStartupSnapshot, snapshot.rows > 0, viewIfLoaded?.window != nil else { return }
+        let (rows, buildMs, applyMs, cached) = snapshot
+        let openedBeforeContactsLoaded = "\(openedBeforeContactsLoaded)"
+        if !cached, !hasRecordedFirstLoadedFrame {
+            hasRecordedFirstLoadedFrame = true
+            DispatchQueue.main.async {
+                StartupMilestone.record("organizations_list_first_loaded_frame", [
+                    "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+                ])
+            }
+        }
+        guard !hasRecordedFirstPopulatedFrame else { return }
+        hasRecordedFirstPopulatedFrame = true
+        StartupMilestone.record("organizations_list_first_snapshot", [
+            "rows": "\(rows)",
+            "cached": "\(cached)",
+            "buildMs": String(format: "%.1f", buildMs),
+            "applyMs": String(format: "%.1f", applyMs),
+            "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+        ])
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // Phantom rows have no photo; only records are measured.
+            let visibleIDs = (self.tableView.indexPathsForVisibleRows ?? []).compactMap { self.recordID(at: $0) }
+            StartupMilestone.record("organizations_list_first_populated_frame", [
+                "visibleRows": "\(self.tableView.indexPathsForVisibleRows?.count ?? 0)",
+                "visibleRecords": "\(visibleIDs.count)",
+                "cached": "\(cached)",
+                "openedBeforeContactsLoaded": openedBeforeContactsLoaded,
+            ])
+            #if targetEnvironment(simulator)
+            if StartupBenchmark.isMeasuring(.organizations) {
+                StartupBenchmark.measurePhotos(
+                    visibleIDs: visibleIDs, photoLoader: self.photoLoader, repository: self.repository)
+            }
+            #endif
+        }
     }
 
     private func updateEmptyState() {
@@ -452,6 +567,10 @@ final class OrganizationsListViewController: UIViewController {
 
 extension OrganizationsListViewController: UITableViewDelegate {
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        // Any new pick replaces a phantom opening still waiting on the
+        // launch's full fetch.
+        deferredSelection?.cancel()
+        deferredSelection = nil
         let row = dataSource.itemIdentifier(for: indexPath)
         // Before the editing-mode early return — see
         // `ContactsListViewController.tableView(_:didSelectRowAt:)`. Only a real
@@ -467,6 +586,22 @@ extension OrganizationsListViewController: UITableViewDelegate {
         // editing early-return so a phantom tap always navigates.
         if case .phantom(let key)? = row {
             tableView.deselectRow(at: indexPath, animated: false)
+            if repository.isShowingProvisionalContacts {
+                // Painted from the launch cache: the phantom page lists the
+                // people who name the company from the full cache, so open it
+                // once the full fetch lands (well under a second), resolved
+                // again from that data. One at a time: a later pick, or
+                // leaving the list, cancels it.
+                deferredSelection = Task { [weak self] in
+                    guard let self else { return }
+                    await self.repository.waitUntilInitialLoadCompletes()
+                    guard !Task.isCancelled else { return }
+                    if let phantom = self.repository.phantomOrganization(key: key) {
+                        self.didSelectPhantomOrganization(phantom)
+                    }
+                }
+                return
+            }
             if let phantom = phantomsByKey[key] { didSelectPhantomOrganization(phantom) }
             return
         }
@@ -530,7 +665,7 @@ extension OrganizationsListViewController: UITableViewDataSourcePrefetching {
                   prefetchTasks[id] == nil,
                   photoLoader.cachedImage(for: id, kind: .thumbnail) == nil else { continue }
             prefetchTasks[id] = Task { [weak self, photoLoader] in
-                _ = await photoLoader.image(for: id, kind: .thumbnail)
+                _ = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     self?.prefetchTasks[id] = nil
                 }
@@ -728,15 +863,18 @@ private final class OrganizationCell: UITableViewCell {
         let id = contact.contactID
         representedID = id
         iconView.contentMode = .scaleAspectFill
-        iconView.image = ContactAvatarImage.placeholder(for: contact, diameter: 28)
+        let placeholder = ContactAvatarImage.placeholder(for: contact, diameter: 28)
         if let cached = photoLoader.cachedImage(for: id, kind: .thumbnail) {
             iconView.image = cached
         } else {
+            // A launch-cache seed photo stands in until the live photo
+            // answers — see `ContactsListViewController`'s cell.
+            iconView.image = photoLoader.seedThumbnail(for: id) ?? placeholder
             photoTask = Task { [weak self, photoLoader] in
-                guard let image = await photoLoader.image(for: id, kind: .thumbnail) else { return }
+                let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
                 await MainActor.run {
                     guard self?.representedID == id else { return }
-                    self?.iconView.image = image
+                    self?.iconView.image = image ?? photoLoader.seedThumbnail(for: id) ?? placeholder
                 }
             }
         }

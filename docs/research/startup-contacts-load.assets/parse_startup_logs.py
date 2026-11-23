@@ -2,6 +2,11 @@
 """Summarize startup benchmark logs saved by run_startup_bench.sh.
 
     python3 -I parse_startup_logs.py <run-log> [<run-log> ...]
+    python3 -I parse_startup_logs.py --each-process <block-log> [...]
+
+With `--each-process`, every launch in each file counts as a run (a log
+saved once for a block of launches); otherwise each file is one run, its
+last launch.
 
 Prints one Markdown table: each metric's median and [min-max] across the
 given runs. Metrics come from the app's own log lines:
@@ -12,6 +17,10 @@ given runs. Metrics come from the app's own log lines:
 * `contacts reload phases` (sync.contact-reload): the reload's phases.
 * `bench list snapshot` (app.startup-bench): every People-list snapshot.
 * `bench visible thumbnails ready` / `bench photo load` (app.startup-bench).
+* `contact list cache launch` (sync.contact-list-cache): whether the launch
+  used the cached list, and its phase times.
+* `bench history experiment` (app.startup-bench, `--bench-history-experiments`):
+  each change-history variant's times and counts.
 """
 import re
 import statistics
@@ -41,9 +50,8 @@ def number(value):
 PROCESS = re.compile(r"GuessWho\[(\d+):")
 
 
-def last_process_lines(path):
-    """The lines of the last GuessWho process in the file, so a saved log
-    whose time window overlaps the previous launch still yields one run."""
+def process_lines(path):
+    """Each GuessWho process's lines in the file, in the order they appear."""
     by_pid = {}
     order = []
     with open(path, encoding="utf-8", errors="replace") as handle:
@@ -56,22 +64,43 @@ def last_process_lines(path):
                 by_pid[pid] = []
                 order.append(pid)
             by_pid[pid].append(raw)
-    return by_pid[order[-1]] if order else []
+    return [by_pid[pid] for pid in order]
 
 
-def parse_run(path):
+def last_process_lines(path):
+    """The lines of the last GuessWho process in the file, so a saved log
+    whose time window overlaps the previous launch still yields one run."""
+    processes = process_lines(path)
+    return processes[-1] if processes else []
+
+
+def parse_run(lines):
     metrics = {}
-    counts = {"full fetches": 0, "reloads": 0, "list snapshots": 0, "list snapshots with rows": 0}
+    counts = {"full fetches": 0, "full fetches reused": 0, "reloads": 0, "list snapshots": 0,
+              "list snapshots with rows": 0}
     snapshot_ms = 0.0
     first_reload_seen = False
-    for fields in filter(None, map(parse_line, last_process_lines(path))):
+    for fields in filter(None, map(parse_line, lines)):
         msg = fields.get("msg")
         if msg == "startup milestone":
             name = fields.get("milestone")
             metrics.setdefault(f"milestone: {name} (ms since process start)",
                                number(fields.get("sinceProcessStartMs")))
+            if name and name.endswith("_first_populated_frame") and "cached" in fields:
+                # Builds with the startup cache: whether that frame showed
+                # the cached rows.
+                metrics.setdefault("count: first populated frame cached",
+                                   1 if fields.get("cached") == "true" else 0)
         elif msg == "full contact fetch started":
             counts["full fetches"] += 1
+        elif msg == "full contact fetch reused":
+            counts["full fetches reused"] += 1
+        elif msg == "contact list cache launch" and "count: cache launch used" not in metrics:
+            # Builds with the startup cache: the launch's outcome and phases.
+            metrics["count: cache launch used"] = 1 if fields.get("outcome") == "used" else 0
+            for key, value in fields.items():
+                if key.endswith("Ms") and number(value) is not None:
+                    metrics[f"cache launch: {key}"] = number(value)
         elif msg == "full contact enumeration" and "enum: totalMs" not in metrics:
             for key in ("contacts", "totalMs", "storeMs", "mapMs"):
                 metrics[f"enum: {key}"] = number(fields.get(key))
@@ -80,7 +109,7 @@ def parse_run(path):
             if not first_reload_seen:
                 first_reload_seen = True
                 for key in ("fetchMs", "indexMs", "repairTimestampsMs", "sidecarProjectionMs",
-                            "projectionWalkMs", "publishMs", "totalMs"):
+                            "projectionWalkMs", "provisionalMs", "publishMs", "totalMs"):
                     if key in fields:
                         metrics[f"reload: {key}"] = number(fields.get(key))
         elif msg == "bench list snapshot":
@@ -101,10 +130,28 @@ def parse_run(path):
                 fields.get("sinceProcessStartMs"))
             metrics["photos: visible rows"] = number(fields.get("visibleRows"))
             metrics["photos: visible rows with photo"] = number(fields.get("withPhoto"))
+            if "rowsFlaggedWithPhoto" in fields:
+                # Builds with the startup cache: visible rows whose contact
+                # has a photo, against which `withPhoto` (seeds on screen)
+                # is compared at the cached frame.
+                metrics["photos: visible rows flagged with photo"] = number(fields.get("rowsFlaggedWithPhoto"))
+            if "fromCache" in fields:
+                metrics["photos: visible thumbnails from cache"] = 1 if fields.get("fromCache") == "true" else 0
+        elif msg == "bench visible thumbnails verified":
+            # Builds with the startup cache: the rows' live thumbnails, after
+            # the seeds the cached paint showed.
+            metrics["photos: visible thumbnails verified (ms since process start)"] = number(
+                fields.get("sinceProcessStartMs"))
+            metrics["photos: visible rows with live photo"] = number(fields.get("withPhoto"))
         elif msg == "bench fetch experiment":
             variant = fields.get("variant")
             metrics[f"fetch experiment: {variant} medianMs"] = number(fields.get("medianMs"))
             metrics[f"fetch experiment: {variant} contacts"] = number(fields.get("contacts"))
+        elif msg == "bench history experiment":
+            variant = fields.get("variant")
+            for key in ("medianMs", "minMs", "firstMs", "events", "updates", "drops", "contacts", "saved"):
+                if key in fields:
+                    metrics[f"history experiment: {variant} {key}"] = number(fields.get(key))
         elif msg == "bench photo load":
             kind = fields.get("kind")
             for key in ("medianFetchMs", "maxFetchMs", "medianDecodeMs", "maxDecodeMs",
@@ -122,11 +169,30 @@ def parse_run(path):
         metrics["derived: app init -> first populated frame ms"] = frame - init
     if init is not None and thumbs is not None:
         metrics["derived: app init -> visible thumbnails ready ms"] = thumbs - init
+    # Per list (--bench-tab): People's milestones are contacts_list_*, the
+    # others favorites_list_* and organizations_list_*.
+    for name in ("contacts_list", "favorites_list", "organizations_list"):
+        listed = metrics.get(f"milestone: {name}_first_populated_frame (ms since process start)")
+        if init is not None and listed is not None:
+            metrics[f"derived: app init -> {name} first populated frame ms"] = listed - init
+        # Builds with the startup cache: the first rows from the full fetch
+        # (the populated frame above is then the cached rows).
+        loaded = metrics.get(f"milestone: {name}_first_loaded_frame (ms since process start)")
+        if init is not None and loaded is not None:
+            metrics[f"derived: app init -> {name} first loaded frame ms"] = loaded - init
+    verified = metrics.get("photos: visible thumbnails verified (ms since process start)")
+    if init is not None and verified is not None:
+        metrics["derived: app init -> visible thumbnails verified ms"] = verified - init
     return metrics
 
 
-def main(paths):
-    runs = [parse_run(path) for path in paths]
+def main(args):
+    # `--each-process`: every GuessWho process in each file is a run (one
+    # saved log per block of launches); otherwise the last process per file.
+    if args and args[0] == "--each-process":
+        runs = [parse_run(lines) for path in args[1:] for lines in process_lines(path)]
+    else:
+        runs = [parse_run(last_process_lines(path)) for path in args]
     keys = []
     for run in runs:
         for key in run:

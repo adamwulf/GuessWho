@@ -269,6 +269,12 @@ public final class ContactsRepository: NSObject {
     /// flake while `--no-parallel` passes).
     private let notificationCenter: NotificationCenter
 
+    /// The device-local list cache (docs/contact-list-cache.md), or nil when
+    /// the host doesn't keep one (tests, sample data). Nil changes nothing
+    /// about how the repository loads.
+    @ObservationIgnored private let listCache: ContactListCache?
+    @ObservationIgnored private let listCacheState = ContactListCacheState()
+
     public private(set) var contacts: [Contact] = []
     public private(set) var isLoading = false
     /// The latest failure recorded instead of thrown. A failure reaches this
@@ -482,7 +488,8 @@ public final class ContactsRepository: NSObject {
         sync: GuessWhoSync? = nil,
         favorites: FavoritesStore? = nil,
         notificationCenter: NotificationCenter = .default,
-        photoSourceDefaults: UserDefaults = .standard
+        photoSourceDefaults: UserDefaults = .standard,
+        listCache: ContactListCache? = nil
     ) {
         self.init(
             contacts: contacts,
@@ -490,7 +497,8 @@ public final class ContactsRepository: NSObject {
             favorites: favorites,
             notificationCenter: notificationCenter,
             creationTimestampRepairs: UserDefaultsContactCreationTimestampRepairStore(),
-            photoSourceDefaults: photoSourceDefaults
+            photoSourceDefaults: photoSourceDefaults,
+            listCache: listCache
         )
     }
 
@@ -521,7 +529,8 @@ public final class ContactsRepository: NSObject {
         favorites: FavoritesStore? = nil,
         notificationCenter: NotificationCenter = .default,
         creationTimestampRepairs: ContactCreationTimestampRepairStoring,
-        photoSourceDefaults: UserDefaults = .standard
+        photoSourceDefaults: UserDefaults = .standard,
+        listCache: ContactListCache? = nil
     ) {
         self.contactsStore = contacts
         self.thumbnailBatcher = ContactThumbnailBatcher { localIDs in
@@ -530,6 +539,7 @@ public final class ContactsRepository: NSObject {
         self.sync = sync
         self.favorites = favorites
         self.notificationCenter = notificationCenter
+        self.listCache = listCache
         self.creationTimestampRepairs = creationTimestampRepairs
         self.photoSources = ContactPhotoSourceTracker(defaults: photoSourceDefaults)
         super.init()
@@ -557,6 +567,18 @@ public final class ContactsRepository: NSObject {
     /// denied permission or a transient Contacts failure.
     @discardableResult
     public func reload() async -> ContactsRepositoryReloadOutcome {
+        // The sidecar walk `prefetchForLaunch()` started, unless a sidecar
+        // change has stopped it since: this reload adopts it as its early
+        // walk. Taken out of `pendingEarlyWalk` first so the generation bump
+        // below doesn't stop it.
+        var adoptedLaunchWalk: EarlyProjectionWalk?
+        if let launchWalk = listCacheState.launchWalk {
+            listCacheState.launchWalk = nil
+            if let pending = pendingEarlyWalk, pending.stop === launchWalk.stop {
+                adoptedLaunchWalk = launchWalk
+                pendingEarlyWalk = nil
+            }
+        }
         // A full reload participates in the shared sidecar-refresh generation
         // scheme (see `refreshGeneration`): it advances the token up front —
         // superseding any older in-flight reload AND any queued sidecar delta —
@@ -604,18 +626,67 @@ public final class ContactsRepository: NSObject {
         // The sidecar corpus walk reads no Contacts data, so it runs while
         // Contacts answers instead of after; see `EarlyProjectionWalk`.
         let walkReport = ReloadWalkReport(earlyWalk: sync == nil ? "none" : "superseded")
-        let earlyWalk = startEarlyProjectionWalk(report: walkReport)
+        let earlyWalk: EarlyProjectionWalk?
+        if let adoptedLaunchWalk {
+            let walk = EarlyProjectionWalk(
+                task: adoptedLaunchWalk.task,
+                startedAtWriteGeneration: adoptedLaunchWalk.startedAtWriteGeneration,
+                stop: adoptedLaunchWalk.stop,
+                report: walkReport
+            )
+            pendingEarlyWalk = walk
+            earlyWalk = walk
+        } else {
+            earlyWalk = startEarlyProjectionWalk(report: walkReport)
+        }
+        // A launch with cached list rows paints them as soon as they are
+        // proved, beside the full fetch (already started by
+        // `prefetchForLaunch()`), never instead of waiting for it. The fetch's
+        // return cancels a paint that hasn't happened yet: the cached rows show
+        // only until the real ones exist.
+        var launchPaint: Task<Void, Never>?
+        if !hasCompletedInitialLoad, let launchProvisional = listCacheState.launchProvisional {
+            listCacheState.launchProvisional = nil
+            launchPaint = Task { [weak self] in
+                await self?.publishLaunchProvisional(
+                    launchProvisional,
+                    earlyWalk: earlyWalk,
+                    generation: generation,
+                    contactGeneration: contactGeneration
+                )
+            }
+            listCacheState.launchPaint = launchPaint
+        }
+        var historyToken: Data?
         do {
-            let fetched = try await contactsStore.fetchAll()
+            // The launch reload may take a launch prefetch that finished
+            // before it got here (see `fetchAllForLaunch()`); later reloads
+            // always fetch.
+            let fetched: ContactFetchResult
+            do {
+                fetched = hasCompletedInitialLoad
+                    ? try await contactsStore.fetchAllWithHistoryToken()
+                    : try await contactsStore.fetchAllForLaunch()
+            } catch {
+                launchPaint?.cancel()
+                throw error
+            }
+            launchPaint?.cancel()
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
-            setContacts(fetched)
+            // The real rows from here on, not only once this reload publishes
+            // (after the sidecar walk): a list re-rendering on the new
+            // `contacts` must not read the cached rows instead.
+            listCacheState.provisional = nil
+            setContacts(fetched.contacts)
+            historyToken = fetched.historyToken
             clock.lap("indexMs")
             lastError = nil
             fetchedContacts = true
         } catch {
             guard contactGeneration == contactReloadGeneration else { return .superseded }
             clock.lap("fetchMs")
+            listCacheState.provisional = nil
             setContacts([])
             recordFailure("Contacts fetch failed", error)
             fetchFailure = "Contacts fetch failed: \(error.localizedDescription)"
@@ -665,6 +736,9 @@ public final class ContactsRepository: NSObject {
         }
         lastReloadOutcome = outcome
         hasCompletedInitialLoad = true
+        // The cached rows give way to the real ones in this same turn, so a
+        // list applying the post below never sees both.
+        listCacheState.provisional = nil
         let waiters = initialLoadWaiters
         initialLoadWaiters.removeAll()
         for waiter in waiters { waiter.resume() }
@@ -676,6 +750,11 @@ public final class ContactsRepository: NSObject {
             inFlightSidecarChangeSet = nil
         }
         logReloadPhases(clock, outcome: outcome, walk: walkReport)
+        if fetchedContacts {
+            saveListSnapshot(historyToken: historyToken)
+        } else {
+            wipeListCacheUnlessFullAccess()
+        }
         return outcome
     }
 
@@ -815,18 +894,277 @@ public final class ContactsRepository: NSObject {
     /// a contact change in between makes the reload fetch afresh (the
     /// adapter's store-change generation). A store without a single-flight
     /// simply fetches twice. Returns the task so a test can await it.
+    ///
+    /// With a list cache, it also starts proving the saved list rows current
+    /// (`ContactListLaunch.prepare`) for the launch reload to paint. The proof
+    /// and the fetch run side by side (the proof's Contacts reads have their
+    /// own path; see `listSnapshotChanges`): the fetch never waits for the
+    /// proof, and a proof that finishes after the fetch paints nothing.
     @discardableResult
     public func prefetchForLaunch() -> Task<Void, Never> {
         let store = contactsStore
         let log = Self.reloadLog
-        return Task.detached(priority: .userInitiated) {
+        if let listCache, !hasCompletedInitialLoad, listCacheState.launchProvisional == nil {
+            let launch = Task.detached(priority: .userInitiated) {
+                await ContactListLaunch.prepare(store: store, cache: listCache)
+            }
+            listCacheState.launchProvisional = launch
+            // Every cache write after this launch's fetch waits for the proof,
+            // which may itself wipe the cache: a save must land after it.
+            listCacheState.saveTail = Task { _ = await launch.value }
+            // Under a time sort or a Linked filter the cached paint waits for
+            // the sidecar walk (timestamps and link counts), so start it now
+            // rather than when the launch reload starts after scene setup;
+            // that reload adopts it. A sidecar change before then stops it,
+            // and the reload walks as before.
+            if sync != nil, pendingEarlyWalk == nil {
+                listCacheState.launchWalk = startEarlyProjectionWalk(
+                    report: ReloadWalkReport(earlyWalk: "superseded"))
+            }
+        }
+        return Task.detached(priority: .userInitiated) { [weak self] in
             guard await store.contactsAuthorizationStatus() == .authorized else { return }
             do {
-                _ = try await store.fetchAll()
+                _ = try await store.fetchAllWithHistoryToken()
+                // The launch reload normally takes this result as soon as it
+                // asks (`fetchAllForLaunch()`), so a cached paint after this
+                // point would only delay it. After a store change it fetches
+                // again instead, with no cached paint, as an uncached launch.
+                await self?.noteLaunchFetchLanded()
             } catch {
                 // The reload's own fetch reports and records the failure.
                 log.notice("launch contacts prefetch failed", metadata: error.logMetadata())
             }
+        }
+    }
+
+    // MARK: - Contact list startup cache
+    //
+    // docs/contact-list-cache.md. The cached rows live apart from `contacts`
+    // (`listCacheState.provisional`), and only the painted lists read them:
+    // `peopleSectionIDs`, `organizationRowSectionIDs`, the
+    // `phantomOrganizations` property, `favoriteListItems(…,
+    // includingProvisionalContacts: true)` and `listContact(id:)`.
+
+    /// True from the provisional paint until the first full fetch lands.
+    public var isShowingProvisionalContacts: Bool {
+        !hasCompletedInitialLoad && listCacheState.provisional != nil
+    }
+
+    /// `contact(id:)`, or while the provisional list is showing, its row. The
+    /// row carries only what a list row shows; anything that edits, matches
+    /// or opens a contact must use `contact(id:)`.
+    public func listContact(id: ContactID) -> Contact? {
+        if let contact = contact(id: id) { return contact }
+        guard isShowingProvisionalContacts else { return nil }
+        return listCacheState.provisional?.contact(id: id)
+    }
+
+    /// Paint the launch's proved-current rows — after the early sidecar walk
+    /// when the paint depends on it (see below). Skipped when a newer reload
+    /// took over or the full fetch returned first (which cancels this task).
+    private func publishLaunchProvisional(
+        _ launch: Task<ContactListLaunch.Proof, Never>,
+        earlyWalk: EarlyProjectionWalk?,
+        generation: Int,
+        contactGeneration: Int
+    ) async {
+        let proof = await launch.value
+        // Too late: the fetch returned first, or the launch prefetch's fetch
+        // already landed (see `noteLaunchFetchLanded()`). Its snapshot save
+        // sets the seed permission instead.
+        guard !Task.isCancelled, !listCacheState.launchFetchLanded else { return }
+        listCacheState.seedWritesAllowed = proof.accessIsFull
+        guard let rows = proof.rows else { return }
+        // Only a time order (timestamps) or a Linked filter (links) changes
+        // which rows show or where; otherwise the walk adds only the People and
+        // Organizations rows' "N links" captions, which then arrive with the
+        // full fetch. Favorites reads neither. Waiting costs the walk's whole
+        // run (~90 ms warm on the benchmark simulator, beside the fetch), so
+        // wait only when the paint would otherwise be wrong.
+        let paintNeedsWalk = sortOrder.isTimeOrder || peopleFilter == .linked || organizationsFilter == .linked
+        // Without sidecar storage there is nothing to walk: the final list
+        // has no timestamps or links either.
+        if paintNeedsWalk, let sync {
+            guard let earlyWalk,
+                  let projection = await earlyWalk.projectionIfCurrent(sync: sync),
+                  generation == refreshGeneration else {
+                // No usable walk (a sidecar write or change since it began):
+                // the cached rows would paint in the wrong order or with the
+                // wrong rows, so the full fetch paints instead.
+                return
+            }
+            // The same values the reload installs after its fetch; installing
+            // them now changes nothing but when they arrive.
+            contactTimestampsByID = projection.timestamps ?? [:]
+            let links = projection.links
+            linkedContactIDs = Set((links?.endpoints ?? []).map(\.id))
+            linkCountsByID = Dictionary(
+                uniqueKeysWithValues: (links?.counts ?? [:]).map { ($0.key.id, $0.value) }
+            )
+        }
+        guard !Task.isCancelled, !listCacheState.launchFetchLanded,
+              contactGeneration == contactReloadGeneration, !hasCompletedInitialLoad else { return }
+        listCacheState.provisional = ProvisionalContactList(rows)
+        notificationCenter.post(name: .contactsRepositoryProvisionalListDidChange, object: self)
+    }
+
+    /// Write the cache's rows (every contact, as `ContactListSnapshot.Row`)
+    /// with the token read before the fetch that produced them, off the main
+    /// actor and in order. Only with full access; a store with no change
+    /// history (no token) never writes one.
+    private func saveListSnapshot(historyToken: Data?) {
+        guard let listCache, let historyToken else { return }
+        let contacts = contacts
+        let store = contactsStore
+        let previous = listCacheState.saveTail
+        listCacheState.saveTail = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            let log = ContactListCache.log
+            let startedAt = DispatchTime.now().uptimeNanoseconds
+            let accessIsFull = await store.contactsAccessLevel() == .full
+            await self?.allowSeedWrites(accessIsFull)
+            guard accessIsFull else {
+                // On the seed queue, behind any seed write queued before
+                // writes were stopped just above.
+                ContactsRepository.listCacheQueue.sync { listCache.wipe(reason: "access-not-full-at-save") }
+                return
+            }
+            let sources: [ContactSource]
+            do {
+                sources = try await store.fetchSources()
+            } catch {
+                log.notice("contact list snapshot not saved", metadata: error.logMetadata())
+                return
+            }
+            let snapshot = ContactListSnapshot(
+                createdAt: Date(),
+                historyToken: historyToken,
+                accountsFingerprint: ContactListCache.accountsFingerprint(sources),
+                iCloudFingerprint: listCache.iCloudFingerprint,
+                rows: contacts.map(ContactListSnapshot.Row.init(contact:))
+            )
+            do {
+                try listCache.saveSnapshot(snapshot)
+                log.info("contact list snapshot saved", metadata: [
+                    "rows": .stringConvertible(snapshot.rows.count),
+                    "durationMs": .string(String(format: "%.1f", ReloadPhaseClock.milliseconds(
+                        from: startedAt, to: DispatchTime.now().uptimeNanoseconds))),
+                ])
+            } catch {
+                // A locked device (complete protection) or a full disk. The
+                // previous snapshot and its token stay valid.
+                log.notice("contact list snapshot not saved", metadata: ContactListCache.codes(error))
+            }
+            // Seeds of contacts that are gone (or whose identity moved) go
+            // with them, then the size bound applies.
+            listCache.pruneThumbnails(keepingKeys: Set(contacts.map { ContactID(contact: $0).effectiveID }))
+            listCache.trimThumbnails()
+        }
+    }
+
+    private func noteLaunchFetchLanded() {
+        listCacheState.launchFetchLanded = true
+    }
+
+    private func allowSeedWrites(_ allowed: Bool) {
+        listCacheState.seedWritesAllowed = allowed
+    }
+
+    /// After a failed fetch: if access is no longer full, nothing cached may
+    /// stay. A transient failure with full access keeps the cache.
+    private func wipeListCacheUnlessFullAccess() {
+        guard let listCache else { return }
+        let store = contactsStore
+        let previous = listCacheState.saveTail
+        listCacheState.saveTail = Task.detached(priority: .utility) { [weak self] in
+            await previous?.value
+            if await store.contactsAccessLevel() != .full {
+                await self?.allowSeedWrites(false)
+                ContactsRepository.listCacheQueue.sync {
+                    listCache.wipe(reason: "access-not-full-after-failed-fetch")
+                }
+            }
+        }
+    }
+
+    /// The seed thumbnail an earlier launch saved for this row, or nil, read
+    /// on the caller's thread. Only while the cached rows show
+    /// (`isShowingProvisionalContacts`): then it is a ~5 KB file read for a
+    /// row being configured, so the row's photo paints in the same frame as
+    /// the row. Nothing writes the cache in that window, so the read never
+    /// waits on its lock behind a write. The live photo replaces the seed.
+    public func listThumbnailSeedNow(for id: ContactID) -> Data? {
+        guard let listCache, isShowingProvisionalContacts else { return nil }
+        return listCache.thumbnailSeed(forKey: id.effectiveID)
+    }
+
+    /// Whether `storeListThumbnailSeed` writes right now: this launch has seen
+    /// full Contacts access and not since lost it.
+    public var acceptsListThumbnailSeeds: Bool {
+        listCache != nil && listCacheState.seedWritesAllowed
+    }
+
+    /// Remember `imageData` as this row's seed thumbnail for the next launch.
+    /// Written in the background; identical bytes only refresh the entry.
+    /// Only once this launch has seen full Contacts access (and not since
+    /// lost it): limited access never writes the cache.
+    public func storeListThumbnailSeed(_ imageData: Data, for id: ContactID) {
+        guard let listCache, listCacheState.seedWritesAllowed else { return }
+        let key = id.effectiveID
+        Self.listCacheQueue.async {
+            do {
+                try listCache.storeThumbnailSeed(imageData, forKey: key)
+            } catch {
+                ContactListCache.log.notice("seed thumbnail not saved", metadata: ContactListCache.codes(error))
+            }
+        }
+    }
+
+    /// Forget this row's seed thumbnail (its live photo is gone).
+    public func removeListThumbnailSeed(for id: ContactID) {
+        guard let listCache else { return }
+        let key = id.effectiveID
+        Self.listCacheQueue.async { listCache.removeThumbnailSeed(forKey: key) }
+    }
+
+    /// Drop every seed thumbnail: the running session's change history was
+    /// reset, so nothing names the contacts whose photos changed.
+    private func wipeListThumbnails(reason: String) {
+        guard let listCache else { return }
+        Self.listCacheQueue.async { listCache.wipeThumbnails(reason: reason) }
+    }
+
+    /// Drop the seed thumbnails of contacts a change delta names, under their
+    /// identity before and after it.
+    private func removeListThumbnailSeeds(_ ids: Set<ContactID>) {
+        guard let listCache, !ids.isEmpty else { return }
+        let keys = ids.map(\.effectiveID)
+        Self.listCacheQueue.async {
+            for key in keys { listCache.removeThumbnailSeed(forKey: key) }
+        }
+    }
+
+    /// Serial background queue for seed writes and removals, so a removal
+    /// queued after a write lands after it.
+    nonisolated private static let listCacheQueue = DispatchQueue(label: "guesswho.contact-list-cache", qos: .utility)
+
+    /// Test seam: the launch reload's cached paint has painted or given up.
+    /// Call after `prefetchForLaunch()` with the reload started; this first
+    /// lets the reload take the proof (it does so before its first suspension).
+    func waitForLaunchPaintForTesting() async {
+        while listCacheState.launchPaint == nil, listCacheState.launchProvisional != nil {
+            await Task.yield()
+        }
+        await listCacheState.launchPaint?.value
+    }
+
+    /// Test seam: wait for every queued snapshot write and seed write or
+    /// removal to land.
+    func waitForListCacheWritesForTesting() async {
+        await listCacheState.saveTail?.value
+        await withCheckedContinuation { continuation in
+            Self.listCacheQueue.async { continuation.resume() }
         }
     }
 
@@ -4234,19 +4572,28 @@ public final class ContactsRepository: NSObject {
     /// referent resolved — an unresolvable favorite projects nil payloads (the
     /// list's "unavailable" state) instead of vanishing, so the row stays
     /// selectable and un-favoritable.
+    ///
+    /// `includingProvisionalContacts`: a list that paints the launch's cached
+    /// rows (the Favorites list, the Mac sidebar) passes true, and while that
+    /// list is showing (`isShowingProvisionalContacts`) contact and department
+    /// favorites resolve against it. Its contacts carry only a row's values,
+    /// so anything else must leave this false.
     public func favoriteListItems(
         from favorites: [Favorite],
         event: (String) -> Event?,
         guide: (String) -> MapsGuide? = { _ in nil },
-        place: (String) -> MapsPlace? = { _ in nil }
+        place: (String) -> MapsPlace? = { _ in nil },
+        includingProvisionalContacts: Bool = false
     ) -> [FavoriteListItem] {
-        favorites.map { favorite in
+        let provisional = includingProvisionalContacts && isShowingProvisionalContacts
+            ? listCacheState.provisional : nil
+        return favorites.map { favorite in
             switch favorite.kind {
             case .contact:
                 FavoriteListItem(
                     id: FavoriteListItem.ID(favorite.stableID),
                     kind: favorite.kind,
-                    contact: contact(guessWhoID: favorite.id)
+                    contact: contact(guessWhoID: favorite.id) ?? provisional?.contact(guessWhoID: favorite.id)
                 )
             case .event:
                 FavoriteListItem(
@@ -4276,7 +4623,7 @@ public final class ContactsRepository: NSObject {
                 FavoriteListItem(
                     id: FavoriteListItem.ID(favorite.stableID),
                     kind: favorite.kind,
-                    department: resolveDepartmentFavorite(favorite.id)
+                    department: resolveDepartmentFavorite(favorite.id, provisional: provisional)
                 )
             }
         }
@@ -4293,11 +4640,26 @@ public final class ContactsRepository: NSObject {
     ///
     /// Matching against the LIVE department also restores the user's
     /// capitalization, which the lowercased stored key had flattened.
-    private func resolveDepartmentFavorite(_ favoriteID: String) -> DepartmentFavorite? {
+    ///
+    /// With `provisional`, the organization and its people come from the
+    /// launch's cached rows instead.
+    private func resolveDepartmentFavorite(
+        _ favoriteID: String,
+        provisional: ProvisionalContactList? = nil
+    ) -> DepartmentFavorite? {
         guard let key = DepartmentFavoriteKey(favoriteID: favoriteID) else { return nil }
-        guard let organization = contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
-        guard let liveName = departments(in: organization).first(where: { key.matches(department: $0) })
-        else { return nil }
+        let organization: Contact
+        let departmentNames: [String]
+        if let provisional {
+            guard let cached = provisional.contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
+            organization = cached
+            departmentNames = departments(inOrganizationNamed: cached.displayName, among: provisional.contacts)
+        } else {
+            guard let live = contact(guessWhoID: key.organizationGuessWhoID) else { return nil }
+            organization = live
+            departmentNames = departments(in: live)
+        }
+        guard let liveName = departmentNames.first(where: { key.matches(department: $0) }) else { return nil }
         return DepartmentFavorite(organization: organization, department: liveName)
     }
 
@@ -5109,7 +5471,24 @@ public final class ContactsRepository: NSObject {
     /// `peopleSections`. EVERY cached person yields a row — a contact without a
     /// GuessWho URL is still vended, identified by its `localID` fallback, so
     /// nothing is silently dropped before reconciliation runs.
-    public var peopleSectionIDs: [(String, [ContactID])] { sectionedIDs(people) }
+    ///
+    /// While the provisional list is showing (`isShowingProvisionalContacts`)
+    /// the rows come from it, through the same search, filter and sort; a
+    /// search then matches only the fields a row carries (names,
+    /// organization, job title, department) until the full fetch lands.
+    public var peopleSectionIDs: [(String, [ContactID])] {
+        sectionedIDs(filtered(listSource, matching: peopleSearch, where: {
+            $0.contactType == .person && matchesLinkFilter(peopleFilter, contact: $0)
+        }))
+    }
+
+    /// The contacts the painted lists (People, Organizations, Favorites) read:
+    /// the launch's cached rows while they are showing, else `contacts`. Only
+    /// those lists' projections may read it — its contacts can be partial.
+    private var listSource: [Contact] {
+        guard isShowingProvisionalContacts, let provisional = listCacheState.provisional else { return contacts }
+        return provisional.contacts
+    }
 
     /// Organization rows addressed by `ContactID`, sectioned A–Z. Mirrors
     /// `organizationsSections`.
@@ -5129,11 +5508,12 @@ public final class ContactsRepository: NSObject {
     /// ignored, and equal names (case-insensitive) collapse to one phantom.
     /// Returned sorted by `key` for a deterministic order. Under the Linked
     /// filter nothing qualifies: a phantom has no record, so it can hold no link.
-    /// See `PhantomOrganization`.
+    /// See `PhantomOrganization`. It is the Organizations list's projection, so
+    /// while the launch's cached rows are showing it is computed from them.
     public var phantomOrganizations: [PhantomOrganization] {
         // A phantom holds no link, so the Linked filter excludes every phantom.
         guard organizationsFilter != .linked else { return [] }
-        return phantomOrganizations(matching: organizationsSearch)
+        return phantomOrganizations(matching: organizationsSearch, in: listSource)
     }
 
     /// Every phantom organization whose name matches `query` (blank = all),
@@ -5143,18 +5523,22 @@ public final class ContactsRepository: NSObject {
     /// single-key lookup use it so the list's transient search/filter state can
     /// never leak into them.
     public func phantomOrganizations(matching query: String) -> [PhantomOrganization] {
+        phantomOrganizations(matching: query, in: contacts)
+    }
+
+    private func phantomOrganizations(matching query: String, in source: [Contact]) -> [PhantomOrganization] {
         // Names that already have a real organization record are NOT phantoms.
         // Precompute the record-name set once (O(n)) so the per-person check is
         // O(1) rather than a nested `organizationContact(named:)` scan.
         let recordKeys = Set(
-            contacts.lazy
+            source.lazy
                 .filter { $0.contactType == .organization }
                 .map { self.normalizedOrgKey($0.displayName) }
         )
 
         var counts: [String: Int] = [:]          // key → associated people
         var spellings: [String: Set<String>] = [:] // key → distinct display spellings
-        for person in contacts where person.contactType == .person {
+        for person in source where person.contactType == .person {
             let key = normalizedOrgKey(person.organizationName)
             guard !key.isEmpty, !recordKeys.contains(key) else { continue }
             let spelling = person.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5197,9 +5581,13 @@ public final class ContactsRepository: NSObject {
     /// sort/section keys: the real record, or a name-only synthesized org for a
     /// phantom. Phantoms have no timestamps, so under a time order they land in
     /// "Earlier"; under a name order they interleave with records by name.
+    /// While the launch's cached rows are showing, both come from them.
     public var organizationRowSectionIDs: [(String, [OrganizationRow])] {
         var items: [(row: OrganizationRow, keyContact: Contact)] = []
-        for org in organizations {
+        let records = filtered(listSource, matching: organizationsSearch, where: {
+            $0.contactType == .organization && matchesLinkFilter(organizationsFilter, contact: $0)
+        })
+        for org in records {
             items.append((.record(ContactID(contact: org)), org))
         }
         for phantom in phantomOrganizations {
@@ -5432,9 +5820,13 @@ public final class ContactsRepository: NSObject {
     /// the organization's display name. Inferred association only (no sidecar
     /// link), people only, sorted by display name.
     public func contactsAssociated(withOrganizationNamed name: String) -> [Contact] {
+        contactsAssociated(withOrganizationNamed: name, among: contacts)
+    }
+
+    private func contactsAssociated(withOrganizationNamed name: String, among source: [Contact]) -> [Contact] {
         let needle = normalizedOrgKey(name)
         guard !needle.isEmpty else { return [] }
-        return contacts
+        return source
             .filter { person in
                 person.contactType == .person &&
                     normalizedOrgKey(person.organizationName) == needle
@@ -5456,9 +5848,13 @@ public final class ContactsRepository: NSObject {
     /// The name-based core of `departments(in:)`, so a phantom organization can
     /// list its departments too. Same de-dup + sort contract.
     public func departments(inOrganizationNamed name: String) -> [String] {
+        departments(inOrganizationNamed: name, among: contacts)
+    }
+
+    private func departments(inOrganizationNamed name: String, among source: [Contact]) -> [String] {
         var seen: Set<String> = []
         var result: [String] = []
-        for person in contactsAssociated(withOrganizationNamed: name) {
+        for person in contactsAssociated(withOrganizationNamed: name, among: source) {
             let name = person.departmentName.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
             result.append(name)
@@ -5787,6 +6183,8 @@ public final class ContactsRepository: NSObject {
             // here; a member list has to assume it may have.
             self.groupMembershipRevision &+= 1
             if requiresFullReload {
+                // No delta names what changed, so no seed photo is known good.
+                self.wipeListThumbnails(reason: "history-reset-while-running")
                 await self.reload()
             } else if let changeSet {
                 await self.apply(changeSet)
@@ -6254,6 +6652,17 @@ public final class ContactsRepository: NSObject {
             }
         }
         if fetched != nil { lastError = nil }
+        // A changed contact's seed photo for the next launch may be stale.
+        var staleSeeds: Set<ContactID> = []
+        for change in changeSet.changes {
+            let localID: String
+            switch change {
+            case .updated(let id), .deleted(let id): localID = id
+            }
+            if let before = contactsByLocalID[localID] { staleSeeds.insert(before.contactID) }
+            if let after = fetched?[localID] { staleSeeds.insert(after.contactID) }
+        }
+        removeListThumbnailSeeds(staleSeeds)
         setContacts(working.contacts)
         postDidReload()
     }
@@ -6263,7 +6672,11 @@ public final class ContactsRepository: NSObject {
     /// Filters by `predicate` + search query, then sorts by the CURRENT
     /// `sortOrder` (see `sorted(_:)` for the ordering rules).
     private func filtered(matching query: String, where predicate: (Contact) -> Bool) -> [Contact] {
-        let matched = contacts.filter(predicate).filter { $0.matches(searchQuery: query) }
+        filtered(contacts, matching: query, where: predicate)
+    }
+
+    private func filtered(_ source: [Contact], matching query: String, where predicate: (Contact) -> Bool) -> [Contact] {
+        let matched = source.filter(predicate).filter { $0.matches(searchQuery: query) }
         return sorted(matched)
     }
 
@@ -6299,6 +6712,7 @@ public final class ContactsRepository: NSObject {
                 item: item,
                 primary: contact[keyPath: primaryKey],
                 display: contact.displayName,
+                identifier: contact.localID,
                 timestamp: kind.map { timestamp($0, for: contact) ?? .distantPast }
             )
         }
@@ -6317,17 +6731,24 @@ public final class ContactsRepository: NSObject {
         let item: T
         let primary: String
         let display: String
+        /// The Contacts identifier: the last tie-break.
+        let identifier: String
         /// Nil for name orders.
         let timestamp: Date?
     }
 
     /// Shared alphabetical comparator: compare the primary key
-    /// case-insensitively, breaking ties on `displayName`. Returns true when
-    /// `lhs` sorts before `rhs`.
+    /// case-insensitively, breaking ties on `displayName`, then on the
+    /// Contacts identifier. The last tie-break makes two identically named
+    /// contacts order the same way whatever order they arrive in, so the
+    /// cached list painted at launch and the fetched list that replaces it
+    /// can't swap them. Returns true when `lhs` sorts before `rhs`.
     private static func nameOrdered<T>(_ lhs: SortKeys<T>, _ rhs: SortKeys<T>) -> Bool {
         let primary = lhs.primary.localizedCaseInsensitiveCompare(rhs.primary)
         if primary != .orderedSame { return primary == .orderedAscending }
-        return lhs.display.localizedCaseInsensitiveCompare(rhs.display) == .orderedAscending
+        let display = lhs.display.localizedCaseInsensitiveCompare(rhs.display)
+        if display != .orderedSame { return display == .orderedAscending }
+        return lhs.identifier < rhs.identifier
     }
 
     /// The cached timestamp `kind` for `contact`, or nil when the contact is

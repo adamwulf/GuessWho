@@ -139,6 +139,13 @@ touching that subsystem:
   All Photos, older encrypted files, changes made in Contacts.app, and what a
   failed write leaves behind. Read before touching contact photos, a `.dat`
   file's lifetime, or `ContactPhotoSourceTracker`.
+- [`docs/contact-list-cache.md`](docs/contact-list-cache.md) — the launch
+  cache that paints Favorites, People and Organizations from a device-local
+  snapshot proved current by the Contacts change history: where cached rows
+  may be read (never `contacts`), the token invariant, the schema-version and
+  full-access rules, seed thumbnails, and the launch log lines. Read before
+  touching launch loading, the contact lists' data sources, or the list photo
+  loader.
 - [`docs/autocomplete.md`](docs/autocomplete.md) — text-field autocomplete:
   how a field opts in (`.autocomplete(text:candidates:)` +
   `.autocompleteMenuHost()`), the shared filter, the candidate lists, and

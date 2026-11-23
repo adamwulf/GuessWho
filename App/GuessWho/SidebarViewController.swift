@@ -135,6 +135,7 @@ final class SidebarViewController: UIViewController {
     private nonisolated(unsafe) var contactsChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var eventsChangedObserver: NSObjectProtocol?
     private nonisolated(unsafe) var guidesChangedObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var provisionalObserver: NSObjectProtocol?
 
     /// The right-click menu for a favorite CHILD row, routed by kind through the
     /// same `FavoriteContextMenuRouter` the Favorites list uses: a favorited
@@ -186,6 +187,7 @@ final class SidebarViewController: UIViewController {
         if let contactsChangedObserver { center.removeObserver(contactsChangedObserver) }
         if let eventsChangedObserver { center.removeObserver(eventsChangedObserver) }
         if let guidesChangedObserver { center.removeObserver(guidesChangedObserver) }
+        if let provisionalObserver { center.removeObserver(provisionalObserver) }
     }
 
     override func viewDidLoad() {
@@ -525,6 +527,13 @@ final class SidebarViewController: UIViewController {
         let id = contact.contactID
         if let image = thumbnail(for: id) {
             content.image = image
+        } else if let seed = photoLoader.seedThumbnail(for: id) {
+            // A launch-cache seed photo (docs/research/contacts-startup-cache.md),
+            // shown until the live photo answers. While the cached rows are
+            // showing no live load can run; the rebuild after the full fetch
+            // lands comes back here and starts it.
+            content.image = seed
+            if !repository.isShowingProvisionalContacts { loadPhotoIfNeeded(for: id) }
         } else {
             content.image = ContactAvatarImage.placeholder(for: contact, diameter: Self.childIconSize)
             loadPhotoIfNeeded(for: id)
@@ -578,8 +587,9 @@ final class SidebarViewController: UIViewController {
     private func loadPhotoIfNeeded(for id: ContactID) {
         guard photoTasks[id] == nil else { return }
         let generation = photoLoader.cacheGeneration
+        let hadSeed = photoLoader.seedThumbnail(for: id) != nil
         photoTasks[id] = Task { [weak self, photoLoader] in
-            let image = await photoLoader.image(for: id, kind: .thumbnail)
+            let image = await photoLoader.image(for: id, kind: .thumbnail, savesLaunchSeed: true)
             guard let self else { return }
             self.photoTasks[id] = nil
             // Repaint ONLY when there's something new to show. A contact with no
@@ -587,8 +597,14 @@ final class SidebarViewController: UIViewController {
             // re-enter `configure(_:for:)`, find nothing on hand, ask again, and
             // spin forever. (The loader negative-caches "no photo", so the
             // repeat asks that a later repaint does trigger are cache hits, not
-            // Contacts fetches.)
-            guard let image else { return }
+            // Contacts fetches.) The one exception: the live answer said "no
+            // photo" and dropped a launch-cache seed the row was showing. One
+            // repaint swaps it for the initials; the seed is gone, so the next
+            // pass can't come back here.
+            guard let image else {
+                if hadSeed, photoLoader.seedThumbnail(for: id) == nil { self.reconfigureVisibleRows() }
+                return
+            }
             // Hold the photo only if contact data did not change while it
             // loaded — otherwise it may be the old photo. Either way, repaint:
             // after a change the repaint asks again for the current photo.
@@ -675,6 +691,19 @@ final class SidebarViewController: UIViewController {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.scheduleDebouncedRebuild()
+            }
+        }
+
+        // The launch's cached contact rows (docs/research/contacts-startup-cache.md):
+        // one post per launch, so the favorite children get their names and
+        // photos at once instead of after the debounce.
+        provisionalObserver = center.addObserver(
+            forName: .contactsRepositoryProvisionalListDidChange,
+            object: repository,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.applySnapshot(animated: false)
             }
         }
     }
@@ -812,7 +841,8 @@ final class SidebarViewController: UIViewController {
             },
             place: { [guidesRepository] uuid in
                 UUID(uuidString: uuid).flatMap { guidesRepository.place(id: $0) }
-            }
+            },
+            includingProvisionalContacts: true
         )
 
         var byID: [FavoriteListItem.ID: FavoriteListItem] = [:]
