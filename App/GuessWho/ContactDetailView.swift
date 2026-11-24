@@ -3929,14 +3929,16 @@ struct ContactDetailView: View {
     }
 
     private func socialProfileLabel(_ labeled: LabeledSocialProfile) -> String {
-        // The CN per-profile label is usually empty; the service (twitter,
-        // linkedin, …) is the meaningful identifier here.
+        // The service (twitter, linkedin, or a custom one the user typed) is
+        // the meaningful identifier, and it's what the editor shows. Contacts
+        // can fill the per-profile label with a default like "home" on save,
+        // so the label is only a fallback.
         let service = labeled.value.service
+        if !service.isEmpty {
+            return CNSocialProfile.localizedString(forService: service)
+        }
         if !labeled.label.isEmpty {
             return localizedLabel(labeled.label)
-        }
-        if !service.isEmpty {
-            return service
         }
         return "social"
     }
