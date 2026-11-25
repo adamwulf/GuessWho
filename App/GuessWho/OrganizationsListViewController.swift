@@ -182,7 +182,7 @@ final class OrganizationsListViewController: UIViewController {
         tableView.estimatedRowHeight = 44
         tableView.sectionIndexBackgroundColor = .clear
         tableView.register(OrganizationCell.self, forCellReuseIdentifier: CellID.organization.rawValue)
-        keepSafeAreaOutOfListRowMargins()
+        applyListRowMargins(to: tableView)
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
             tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),

@@ -160,7 +160,7 @@ final class PlacesListViewController: UIViewController {
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 56
         tableView.register(PlaceCell.self, forCellReuseIdentifier: CellID.place.rawValue)
-        keepSafeAreaOutOfListRowMargins()
+        applyListRowMargins(to: tableView)
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
             tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
