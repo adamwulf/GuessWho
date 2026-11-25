@@ -135,7 +135,7 @@ final class GuidesListViewController: UIViewController {
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 56
         tableView.register(GuideCell.self, forCellReuseIdentifier: CellID.guide.rawValue)
-        keepSafeAreaOutOfListRowMargins()
+        applyListRowMargins(to: tableView)
         view.addSubview(tableView)
         NSLayoutConstraint.activate([
             tableView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
