@@ -28,9 +28,10 @@ enum ContactDetailLayout {
     /// default — gives "Recent Events", "Debug", etc. room to breathe.
     static let sectionHeaderTopPadding: CGFloat = 12
 
-    /// Space below a "more…" disclosure footer, separating it from the next
-    /// section. A footer's breathing room belongs *below* it, not above —
-    /// keeping the link tucked up against the section it discloses rather than
+    /// Space below a section footer link (a field group's "more…", or the
+    /// "Show More" of Recent Events and Recent Email), separating it from the
+    /// next section. A footer's breathing room belongs *below* it, not above —
+    /// keeping the link tucked up against the section it expands rather than
     /// floating in the gap toward the section below.
     static let sectionFooterBottomPadding: CGFloat = 12
 }
@@ -97,12 +98,14 @@ extension View {
         #endif
     }
 
-    /// Style a section *footer* — specifically the "more…" disclosure link — to
-    /// the same centered column the rows use on Catalyst, but put its breathing
-    /// room *below* (separating it from the next section) instead of above. A
-    /// header wants the gap above it; a footer belongs to the section it follows,
-    /// so the gap above is what makes the link read as floating between sections.
-    /// Pulling the margin to the bottom tucks the link up under its own section.
+    /// Style a section *footer* — the contact card's section footer links: a
+    /// field group's "more…" and the "Show More" of Recent Events and Recent
+    /// Email — to the same centered column the rows use on Catalyst, but put
+    /// its breathing room *below* (separating it from the next section) instead
+    /// of above. A header wants the gap above it; a footer belongs to the
+    /// section it follows, so the gap above is what makes the link read as
+    /// floating between sections. Pulling the margin to the bottom tucks the
+    /// link up under its own section.
     @ViewBuilder
     func centeredSectionFooter() -> some View {
         let withBottomMargin = self.padding(.bottom, ContactDetailLayout.sectionFooterBottomPadding)
