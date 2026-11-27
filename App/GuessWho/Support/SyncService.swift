@@ -681,14 +681,15 @@ final class SyncService {
 
     /// EventKit events matched to a contact by attendee `emails` OR by street
     /// `addresses` appearing in the event's location text. Backs the contact
-    /// detail "Recent Events" section. Scans a 10y-past / 1y-future window via
-    /// the package's async wrapper (which hops to a background queue),
-    /// most-recent first, capped at `limit`. Returns `[]` when calendar access
-    /// is denied or BOTH `emails` and `addresses` are empty.
+    /// detail "Recent Events" section. Scans `recentEventsInterval` via the
+    /// package's async wrapper (which hops to a background queue),
+    /// most-recent first, capped at `limit`; a nil `limit` returns every match
+    /// in that window. Returns `[]` when calendar access is denied or BOTH
+    /// `emails` and `addresses` are empty.
     func recentEvents(
         forEmails emails: Set<String>,
         addresses: Set<String> = [],
-        limit: Int = 10
+        limit: Int? = 10
     ) async -> [Event] {
         guard eventsAuthorization == .authorized, let sync,
               !(emails.isEmpty && addresses.isEmpty) else { return [] }
@@ -702,6 +703,14 @@ final class SyncService {
             recordError("recent events lookup failed", error)
             return []
         }
+    }
+
+    /// The dates every `recentEvents` lookup searches: the package's
+    /// launch-stable `GuessWhoSync.recentEventsInterval`, read from the
+    /// package so the app never repeats its length. nil when storage is
+    /// unavailable, where `recentEvents` returns nothing.
+    var recentEventsInterval: DateInterval? {
+        sync?.recentEventsInterval
     }
 
     /// Fill the adapter's attendee/location index after launch without making
