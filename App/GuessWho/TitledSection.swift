@@ -25,19 +25,28 @@ extension EnvironmentValues {
 /// do not pin headers and do not show the problem, and SwiftUI has no API to
 /// stop a `List` from pinning its headers. A section without a header has
 /// nothing to pin.
+///
+/// An optional `subtitle` is a line of small secondary text under the title
+/// (the contact card's "Showing 10 of 57 · Searched Nov 2016 – Nov 2027").
+/// It sits in the header, or in the title row, with the title, so it scrolls
+/// and pins exactly as the title does. Without one, the title draws as it
+/// always has.
 struct TitledSection<Content: View, Footer: View>: View {
     @Environment(\.sectionTitlesAsRows) private var titlesAsRows
 
     private let title: String
+    private let subtitle: String?
     private let content: Content
     private let footer: Footer
 
     init(
         _ title: String,
+        subtitle: String? = nil,
         @ViewBuilder content: () -> Content,
         @ViewBuilder footer: () -> Footer
     ) {
         self.title = title
+        self.subtitle = subtitle
         self.content = content()
         self.footer = footer()
     }
@@ -47,7 +56,7 @@ struct TitledSection<Content: View, Footer: View>: View {
             // A `FooterSection` so the footer, too, follows the list's
             // `\.sectionFootersAsRows`.
             FooterSection {
-                SectionTitleRow(title: title)
+                SectionTitleRow(title: title, subtitle: subtitle)
                 content
             } footer: {
                 footer
@@ -56,7 +65,15 @@ struct TitledSection<Content: View, Footer: View>: View {
             Section {
                 content
             } header: {
-                Text(title).centeredSectionHeader()
+                if let subtitle {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                        SectionSubtitle(text: subtitle)
+                    }
+                    .centeredSectionHeader()
+                } else {
+                    Text(title).centeredSectionHeader()
+                }
             } footer: {
                 footer
             }
@@ -68,8 +85,8 @@ extension TitledSection where Footer == EmptyView {
     /// A titled section with no footer. An `EmptyView` footer adds no footer
     /// space, and no row when footers are drawn as rows: the layout is the
     /// same as a `Section` declared without one.
-    init(_ title: String, @ViewBuilder content: () -> Content) {
-        self.init(title, content: content, footer: { EmptyView() })
+    init(_ title: String, subtitle: String? = nil, @ViewBuilder content: () -> Content) {
+        self.init(title, subtitle: subtitle, content: content, footer: { EmptyView() })
     }
 }
 
@@ -77,14 +94,35 @@ extension TitledSection where Footer == EmptyView {
 /// header it replaces: same font, color, position, and height, with no
 /// separator and no row background. Measured against the `.inset` list's
 /// header on Mac Catalyst (macOS 27.2): the text and every row below it land
-/// on the same pixels.
+/// on the same pixels. A subtitle adds its line below the title, inside the
+/// same margins, so the rows below move down by that line.
 private struct SectionTitleRow: View {
     let title: String
+    let subtitle: String?
 
     /// Read so the title follows a text-size change like the header does.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
+        Group {
+            if let subtitle {
+                VStack(alignment: .leading, spacing: 2) {
+                    titleText
+                    SectionSubtitle(text: subtitle)
+                }
+            } else {
+                titleText
+            }
+        }
+        .centeredSectionHeader()
+        // The header's own top and bottom margins. The default leading and
+        // trailing row insets already line the text up with the header.
+        .listRowInsets(.vertical, 10)
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+    }
+
+    private var titleText: some View {
         Text(title)
             // The header uses UIKit's headline font. SwiftUI's `.headline` is
             // the same face and size but draws about 3% wider.
@@ -95,12 +133,20 @@ private struct SectionTitleRow: View {
                 )
             )))
             .foregroundStyle(Color(uiColor: .secondaryLabel))
-            .centeredSectionHeader()
-            // The header's own top and bottom margins. The default leading and
-            // trailing row insets already line the text up with the header.
-            .listRowInsets(.vertical, 10)
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
             .accessibilityAddTraits(.isHeader)
+    }
+}
+
+/// A section title's subtitle line: small secondary text. It sets its own
+/// font and case so a header's styling (which can capitalize the title)
+/// leaves it as written.
+private struct SectionSubtitle: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .textCase(nil)
     }
 }
