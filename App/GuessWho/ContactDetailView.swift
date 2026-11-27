@@ -4156,9 +4156,11 @@ private struct InfoRow: View {
             TappableInfoRow(label: data.label, value: displayURL, url: URL(string: displayURL),
                             stampsInteraction: false, allowsCopy: true)
         case .link(let title, let urlString):
-            // Same tappable treatment as `.url`, but the row reads as the
-            // ACTION (`title`) while `value` stays the URL, so Copy and the
-            // "Open in Safari" context item still get the real target.
+            // Opens like `.url` (no stamp), but the row reads as the ACTION
+            // (`title`) while `value` stays the URL, so the context menu's Copy
+            // and "Open in Safari" still get the real target. No quick (hover /
+            // swipe) Copy: this is a synthesized search action, not one of the
+            // contact's own web addresses.
             TappableInfoRow(label: data.label, value: urlString, displayValue: title,
                             url: URL(string: urlString),
                             stampsInteraction: false, allowsCopy: false)
@@ -4372,19 +4374,12 @@ private struct TappableInfoRow: View {
                 #if targetEnvironment(macCatalyst)
                 if allowsCopy {
                     Spacer(minLength: 8)
-                    // Trailing Copy button, revealed on hover. `opacity` (not a
-                    // conditional insert) keeps the row height stable as it fades
-                    // in/out. It lives INSIDE the outer Button's label, but as its
-                    // own `.borderless` Button claims a separate hit region: a tap
-                    // on the Copy glyph copies + stamps and does NOT propagate to
-                    // the outer row-open Button.
-                    Button(action: copy) {
-                        Image(systemName: "doc.on.doc")
-                            .foregroundStyle(.tint)
-                    }
-                    .buttonStyle(.borderless)
-                    .opacity(isHovering ? 1 : 0)
-                    .accessibilityLabel("Copy")
+                    // Trailing Copy button, revealed on hover. It lives INSIDE
+                    // the outer Button's label, but as its own `.borderless`
+                    // Button claims a separate hit region: a tap on the Copy
+                    // glyph runs `copy()` and does NOT propagate to the outer
+                    // row-open Button.
+                    HoverCopyButton(isVisible: isHovering, action: copy)
                 }
                 #endif
             }
@@ -4407,7 +4402,8 @@ private struct TappableInfoRow: View {
         }
     }
 
-    /// Copy the RAW value to the system pasteboard and stamp the interaction.
+    /// Copy the RAW value to the system pasteboard, then run `onInteract` — a
+    /// stamp for phone / email, a no-op for url / date.
     private func copy() {
         UIPasteboard.general.string = value
         onInteract()
@@ -4495,17 +4491,10 @@ private struct SidecarFieldRowContent: View {
             #if targetEnvironment(macCatalyst)
             if url != nil {
                 Spacer(minLength: 8)
-                // `opacity` (not a conditional insert) keeps the row height
-                // stable as the button fades in/out.
-                Button {
+                // A sibling of the `Link`, so a click copies without opening.
+                HoverCopyButton(isVisible: isHovering) {
                     UIPasteboard.general.string = displayValue
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .foregroundStyle(.tint)
                 }
-                .buttonStyle(.borderless)
-                .opacity(isHovering ? 1 : 0)
-                .accessibilityLabel("Copy")
             }
             #endif
         }
@@ -4514,6 +4503,27 @@ private struct SidecarFieldRowContent: View {
         #endif
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// The trailing Copy glyph that Catalyst detail rows reveal on hover
+/// (`TappableInfoRow`, `SidecarFieldRowContent`). One view so every row's
+/// button looks and behaves the same. `opacity` (not a conditional insert)
+/// keeps the row height stable as it fades in/out.
+private struct HoverCopyButton: View {
+    let isVisible: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "doc.on.doc")
+                .foregroundStyle(.tint)
+        }
+        .buttonStyle(.borderless)
+        .opacity(isVisible ? 1 : 0)
+        .accessibilityLabel("Copy")
+    }
+}
+#endif
 
 private struct AddressRow: View {
     let label: String
