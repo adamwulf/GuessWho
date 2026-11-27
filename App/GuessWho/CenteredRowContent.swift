@@ -28,10 +28,13 @@ enum ContactDetailLayout {
     /// default — gives "Recent Events", "Debug", etc. room to breathe.
     static let sectionHeaderTopPadding: CGFloat = 12
 
-    /// Space below a "more…" disclosure footer, separating it from the next
-    /// section. A footer's breathing room belongs *below* it, not above —
-    /// keeping the link tucked up against the section it discloses rather than
-    /// floating in the gap toward the section below.
+    /// Space below a section footer styled with `centeredSectionFooter()`,
+    /// separating it from the next section: the contact card's footer links
+    /// (a field group's "more…" and the "Show More" of Recent Events and
+    /// Recent Email, via `sectionFooterLink`) and the contact editor's
+    /// Organization footer text. A footer's breathing room belongs *below* it,
+    /// not above — keeping the footer tucked up against its own section rather
+    /// than floating in the gap toward the section below.
     static let sectionFooterBottomPadding: CGFloat = 12
 }
 
@@ -97,12 +100,15 @@ extension View {
         #endif
     }
 
-    /// Style a section *footer* — specifically the "more…" disclosure link — to
-    /// the same centered column the rows use on Catalyst, but put its breathing
-    /// room *below* (separating it from the next section) instead of above. A
-    /// header wants the gap above it; a footer belongs to the section it follows,
-    /// so the gap above is what makes the link read as floating between sections.
-    /// Pulling the margin to the bottom tucks the link up under its own section.
+    /// Style any section *footer* to the same centered column the rows use on
+    /// Catalyst, but put its breathing room *below* (separating it from the
+    /// next section) instead of above. Used by the contact card's footer links
+    /// (a field group's "more…" and the "Show More" of Recent Events and
+    /// Recent Email, via `sectionFooterLink`) and by the contact editor's
+    /// Organization footer text. A header wants the gap above it; a footer
+    /// belongs to the section it follows, so the gap above is what makes the
+    /// footer read as floating between sections. Pulling the margin to the
+    /// bottom tucks the footer up under its own section.
     @ViewBuilder
     func centeredSectionFooter() -> some View {
         let withBottomMargin = self.padding(.bottom, ContactDetailLayout.sectionFooterBottomPadding)

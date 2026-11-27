@@ -505,16 +505,24 @@ automatic journal has no Date header\[^activityMapping]. Saving does not change
 `lastInteracted` or delete the automatic activity\[^write].
 
 Recent Email excludes every message currently in Highlighted Emails, including
-messages saved by a drop, before taking the ten newest. Matching uses the
+messages saved by a drop, before it shows anything. Matching uses the
 normalized Message-ID, since the two cell families have different UUIDs. The
 filter is derived from the current saved list, so its existing reload
 notifications update both sections together\[^savedFilter].
 
+Recent Email then shows the ten newest remaining messages. Its **Show More**
+footer shows ten more per tap and goes away once every retained message
+shows. A subtitle under the title counts the remaining messages and gives the
+oldest one's date: "Showing 10 of 43 · Since Mar 4, 2026", or "43 emails ·
+Since Mar 4, 2026" when all show. The number shown belongs to the open card:
+a reload keeps it, and opening the card again starts at ten\[^recentPaging].
+
 Highlighted rows have a filled star, also revealed on hover on Catalyst, with
 **Remove Saved Email** as its action\[^starUI].
 Unstarring uses the same tombstone removal as the existing Remove menu item.
-If the automatic activity is still retained and ranks in the newest ten
-unsaved messages, it reappears in Recent Email. Starring it again revives the
+If the automatic activity is still retained, it reappears in Recent Email, in
+its place by received date among the unsaved messages (behind Show More if it
+falls past the rows shown). Starring it again revives the
 saved email with fresh activity metadata, following the existing revive rule:
 an earlier drop's sender name and Date-header sent date are not restored; the
 row uses the sender address and received date instead\[^write]. Stars, drops,
@@ -565,6 +573,7 @@ later wins over it.
 \[^starUI]: [ContactDetailView.saveMailActivity / removeHighlightedEmail / EmailFavoriteRow](../App/GuessWho/ContactDetailView.swift:ContactDetailView.saveMailActivity)
 \[^activityMapping]: [HighlightedEmail.init?(activity:highlightedAt:)](../Sources/GuessWhoSync/HighlightedEmail.swift:HighlightedEmail.init)
 \[^savedFilter]: [MailActivity.excludingHighlightedEmails](../Sources/GuessWhoSync/MailActivity.swift:MailActivity.excludingHighlightedEmails)
+\[^recentPaging]: [ContactDetailView.recentMailSection / RecentActivityPaging](../App/GuessWho/ContactDetailView.swift:ContactDetailView.recentMailSection)
 \[^value]: [HighlightedEmail.cellValue(overlaying:)](../Sources/GuessWhoSync/HighlightedEmail.swift:HighlightedEmail.cellValue)
 \[^decode]: [HighlightedEmail.init?(cellKey:cell:)](../Sources/GuessWhoSync/HighlightedEmail.swift:HighlightedEmail.init)
 \[^fields]: [GuessWhoSync.fields(at:) skips HighlightedEmail.isCellKey](../Sources/GuessWhoSync/GuessWhoSync.swift:GuessWhoSync.fields)

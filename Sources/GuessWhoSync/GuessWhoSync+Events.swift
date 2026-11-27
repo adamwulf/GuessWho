@@ -677,17 +677,21 @@ extension GuessWhoSync {
     /// Async wrapper around `events.eventsWithAttendee(...)` for the contact
     /// detail "Recent Events" section. Matches events to a contact by attendee
     /// `emails` OR by street-line `locations` (see `EventLocationMatcher`).
-    /// Builds a window of `[asOf - 10y, asOf + 1y]` and hops the EventKit scan
+    /// Searches `[asOf - 10y, asOf + 1y]` — the launch-stable
+    /// `recentEventsInterval` when `asOf` is nil — and hops the EventKit scan
     /// to a background queue via `withCheckedThrowingContinuation`: EventKit's
     /// `events(matching:)` is synchronous and scales with the window's calendar
     /// size, so it must NOT block the caller's actor / main thread. Returns
-    /// events sorted most-recent-first, capped at `limit`.
+    /// events sorted most-recent-first, capped at `limit`. A nil `limit`
+    /// returns every match in the window (the contact card pages through them
+    /// itself and shows their count); it asks the store for `Int.max` events.
     public func recentEvents(
         matchingEmails emails: Set<String>,
         matchingLocations locations: Set<String> = [],
         asOf now: Date? = nil,
-        limit: Int = 10
+        limit: Int? = 10
     ) async throws -> [Event] {
+        let limit = limit ?? Int.max
         guard !(emails.isEmpty && locations.isEmpty), limit > 0 else { return [] }
         let interval = now.map { Self.recentEventsWindow(asOf: $0) } ?? recentEventsInterval
         // Capture `self` (which is `@unchecked Sendable`) rather than `events`
