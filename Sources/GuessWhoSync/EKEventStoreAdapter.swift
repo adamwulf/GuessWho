@@ -468,7 +468,9 @@ public final class EKEventStoreAdapter: EventStoreProtocol, @unchecked Sendable 
                 "to": .stringConvertible(interval.end.timeIntervalSince1970),
                 "emails": .stringConvertible(normalized.count),
                 "locations": .stringConvertible(locationNeedles.count),
-                "limit": .stringConvertible(limit),
+                // `Int.max` is the engine's "every match" request
+                // (`GuessWhoSync.recentEvents(limit: nil)`); log it as such.
+                "limit": limit == Int.max ? .string("all") : .stringConvertible(limit),
             ]
         )
 
