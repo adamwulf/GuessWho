@@ -4491,7 +4491,8 @@ private struct SidecarFieldRowContent: View {
             #if targetEnvironment(macCatalyst)
             if url != nil {
                 Spacer(minLength: 8)
-                // A sibling of the `Link`, so a click copies without opening.
+                // Its own `.borderless` hit region (see `HoverCopyButton`), so
+                // a click copies without opening the `Link`.
                 HoverCopyButton(isVisible: isHovering) {
                     UIPasteboard.general.string = displayValue
                 }
@@ -4507,8 +4508,10 @@ private struct SidecarFieldRowContent: View {
 #if targetEnvironment(macCatalyst)
 /// The trailing Copy glyph that Catalyst detail rows reveal on hover
 /// (`TappableInfoRow`, `SidecarFieldRowContent`). One view so every row's
-/// button looks and behaves the same. `opacity` (not a conditional insert)
-/// keeps the row height stable as it fades in/out.
+/// button looks and behaves the same. `.borderless` is load-bearing: it gives
+/// the glyph its own hit region, so a click copies without also firing the
+/// row's Button / Link. `opacity` (not a conditional insert) keeps the row
+/// height stable as it shows and hides.
 private struct HoverCopyButton: View {
     let isVisible: Bool
     let action: () -> Void
