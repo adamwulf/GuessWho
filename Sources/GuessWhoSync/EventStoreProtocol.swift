@@ -65,8 +65,9 @@ public protocol EventStoreProtocol: Sendable {
     /// section: pass the contact's email addresses and street lines, get back
     /// the events the contact appears on or is located at. Results are
     /// de-duplicated across both signals, sorted by `startDate` descending
-    /// (most-recent first) and truncated to `limit`. Returns `[]` when BOTH
-    /// `emails` and `locations` are empty.
+    /// (most-recent first) and truncated to `limit`. `Int.max` asks for every
+    /// match: that is how `GuessWhoSync.recentEvents(limit: nil)` reaches the
+    /// store. Returns `[]` when BOTH `emails` and `locations` are empty.
     ///
     /// Adapter implementations may chunk the interval internally (EventKit's
     /// `predicateForEvents` caps each predicate at 4 years); callers may pass

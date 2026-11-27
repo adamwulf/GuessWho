@@ -189,10 +189,13 @@ public final class GuessWhoSync: @unchecked Sendable {
     /// from other devices arrive as `.guessWhoSidecarsDidChange` instead.
     internal let localWriteGeneration = LocalWriteGeneration()
 
-    /// One launch-stable contact-detail Recent Events window. The attendee
-    /// index is keyed by exact interval, so recomputing `Date()` per contact
-    /// would miss by seconds and repeat the 11-year EventKit walk.
-    internal let recentEventsInterval: DateInterval
+    /// One launch-stable contact-detail Recent Events window: every
+    /// `recentEvents` call without an `asOf` searches exactly this interval.
+    /// The attendee index is keyed by exact interval, so recomputing `Date()`
+    /// per contact would miss by seconds and repeat the 11-year EventKit walk.
+    /// Public so a caller can say which dates it searched (the contact card's
+    /// "Searched Nov 2016 – Nov 2027") without repeating the window's length.
+    public let recentEventsInterval: DateInterval
 
     private let notificationCenter: NotificationCenter
     private var sidecarChangeObserver: NSObjectProtocol?

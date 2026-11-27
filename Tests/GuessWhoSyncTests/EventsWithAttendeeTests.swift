@@ -199,6 +199,54 @@ struct EventsWithAttendeeTests {
     }
 
     @Test
+    func recentEventsNilLimitReturnsEveryMatchInWindow() async throws {
+        // The contact card asks for every match so it can page through them
+        // and show their count; the default cap of 10 must not apply.
+        let now = Date()
+        let alice = EventAttendee(name: "Alice", email: "alice@example.com")
+        let seeded = (0..<25).map { i in
+            event(
+                ekid: "ek-\(i)",
+                title: "event \(i)",
+                startDate: now.addingTimeInterval(Double(-i) * 86400),
+                attendees: [alice]
+            )
+        }
+        let (sync, _) = makeOrchestrator(events: seeded)
+
+        let all = try await sync.recentEvents(
+            matchingEmails: ["alice@example.com"],
+            asOf: now,
+            limit: nil
+        )
+        let capped = try await sync.recentEvents(
+            matchingEmails: ["alice@example.com"],
+            asOf: now
+        )
+
+        #expect(all.map(\.eventKitID) == (0..<25).map { "ek-\($0)" })
+        #expect(capped.map(\.eventKitID) == (0..<10).map { "ek-\($0)" })
+    }
+
+    @Test
+    func recentEventsIntervalIsTheWindowDefaultLookupsSearch() async throws {
+        let counting = CountingEventStore(wrapping: InMemoryEventStore())
+        let anchor = Date(timeIntervalSince1970: 3_000_000)
+        let sync = GuessWhoSync(
+            contacts: InMemoryContactStore(),
+            events: counting,
+            sidecars: InMemorySidecarStore(),
+            deviceID: "device-A",
+            recentEventsAsOf: anchor
+        )
+
+        _ = try await sync.recentEvents(matchingEmails: ["alice@example.com"], limit: nil)
+
+        #expect(sync.recentEventsInterval == GuessWhoSync.recentEventsWindow(asOf: anchor))
+        #expect(counting.eventsWithAttendeeIntervals == [sync.recentEventsInterval])
+    }
+
+    @Test
     func recentEventsAsyncEmptyEmailsReturnsEmpty() async throws {
         let now = Date()
         let alice = EventAttendee(name: "Alice", email: "alice@example.com")
