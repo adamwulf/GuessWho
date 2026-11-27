@@ -219,14 +219,15 @@ struct ContactDetailView: View {
     // engine but does not otherwise mutate observable view state.
     @State private var linkedEventCacheRevision: UInt64 = 0
     @State private var showingEventPicker = false
-    // EventKit events matched to this contact — the contact appears as an
-    // attendee (matched by any email on the card) or the event's location text
-    // contains one of the contact's street lines. Loaded async via SyncService
-    // on each contact load — separate from `eventLinks`, which are user-curated
-    // contact↔event links.
+    // Every EventKit event in the package's search window matched to this
+    // contact — the contact appears as an attendee (matched by any email on
+    // the card) or the event's location text contains one of the contact's
+    // street lines. Loaded async via SyncService on each contact load and
+    // paged in the section below — separate from `eventLinks`, which are
+    // user-curated contact↔event links.
     @State private var recentEvents: [Event] = []
     // Incoming messages reported by the Apple Mail extension and recorded on
-    // this contact. Loaded independently from EventKit activity and capped in
+    // this contact. Loaded independently from EventKit activity and paged in
     // the section below so the card stays compact.
     @State private var mailActivities: [MailActivity] = []
     // Newest-wins gate shared by full contact loads and notification-driven
@@ -338,6 +339,15 @@ struct ContactDetailView: View {
     // Which info field groups (phones/emails/urls) have had their "old"-labeled
     // rows revealed via the per-group "more…" disclosure. Empty = all collapsed.
     @State private var expandedFieldGroups: Set<InfoRowData.FieldGroup> = []
+
+    // How many Recent Events / Recent Email rows each section shows; every
+    // "Show More" tap adds a page. Per-view-instance @State, like
+    // `expandedFieldGroups`: a reload of this card keeps it, and a new card
+    // (another contact, or this one opened again) starts at one page. Each
+    // shell builds a new ContactDetailView for every contact it shows, so a
+    // count never carries over to a different contact.
+    @State private var shownRecentEventCount = RecentActivityPaging.pageSize
+    @State private var shownRecentMailCount = RecentActivityPaging.pageSize
 
     // Contact-link edit state.
     @State private var editingLinkID: UUID?
@@ -1833,17 +1843,25 @@ struct ContactDetailView: View {
     }
 
     /// The "more…" section footer for a field group's hidden "old" rows. Shows
-    /// the hidden count ("more… (2)") in small blue-link style (footnote + tint),
-    /// outside the section's grouped background. Tap is one-way — see
-    /// `groupedInfoSection`.
-    @ViewBuilder
+    /// the hidden count ("more… (2)") as a `sectionFooterLink`. Tap is
+    /// one-way — see `groupedInfoSection`.
     private func moreDisclosureFooter(for group: InfoRowData.FieldGroup, hiddenCount: Int) -> some View {
+        sectionFooterLink("more… (\(hiddenCount))") {
+            _ = expandedFieldGroups.insert(group)
+        }
+    }
+
+    /// A section footer link in small blue-link style (footnote + tint),
+    /// leading-aligned, outside the section's grouped background: the field
+    /// groups' "more…" and the "Show More" of Recent Events and Recent Email.
+    /// `action` runs inside `withAnimation`, so the rows it reveals animate in.
+    private func sectionFooterLink(_ title: String, action: @escaping () -> Void) -> some View {
         Button {
             withAnimation {
-                _ = expandedFieldGroups.insert(group)
+                action()
             }
         } label: {
-            Text("more… (\(hiddenCount))")
+            Text(title)
                 .font(.footnote)
                 .foregroundStyle(.tint)
                 // Pin to the leading edge so it reads as a normal left-aligned
@@ -1860,19 +1878,44 @@ struct ContactDetailView: View {
         .centeredSectionFooter()
     }
 
-    /// "Recent Events": up to 10 EventKit events matched to this contact by
-    /// email attendee (any address on the card) or by location (an event whose
-    /// location text contains one of the contact's street lines). Distinct from
-    /// the user-curated "Linked Events" section. Tapping a row pushes the event
+    /// "Recent Events": every EventKit event in the package's search window
+    /// matched to this contact by email attendee (any address on the card) or
+    /// by location (an event whose location text contains one of the contact's
+    /// street lines), newest first. Shows a page of ten, and its "Show More"
+    /// footer adds ten more per tap until every event shows. The subtitle
+    /// gives the count and the months searched. Distinct from the
+    /// user-curated "Linked Events" section. Tapping a row pushes the event
     /// detail; the `eventKitID` hint lets its adopt-on-load path mint a sidecar
     /// on first open.
     @ViewBuilder
     private var recentEventsSection: some View {
         if !recentEvents.isEmpty {
-            TitledSection("Recent Events") {
-                ForEach(recentEvents, id: \.id) { event in
+            let total = recentEvents.count
+            let shown = shownRecentEventCount
+            TitledSection(
+                "Recent Events",
+                subtitle: RecentActivityPaging.eventsSubtitle(
+                    shown: shown,
+                    total: total,
+                    searched: service.recentEventsInterval
+                )
+            ) {
+                ForEach(
+                    recentEvents.prefix(RecentActivityPaging.visibleCount(shown: shown, total: total)),
+                    id: \.id
+                ) { event in
                     recentEventRow(event)
                         .centeredRowContent()
+                }
+            } footer: {
+                if RecentActivityPaging.hasMore(shown: shown, total: total) {
+                    sectionFooterLink("Show More") {
+                        // Read the state, not `shown`, so a second tap before
+                        // the next render still adds its own page.
+                        shownRecentEventCount = RecentActivityPaging.shownCount(
+                            afterShowingMore: shownRecentEventCount
+                        )
+                    }
                 }
             }
         }
@@ -1906,17 +1949,38 @@ struct ContactDetailView: View {
         MailActivity.excludingHighlightedEmails(highlightedEmails, from: mailActivities)
     }
 
-    /// The ten newest incoming messages not in Highlighted Emails. Message
-    /// links are a best-effort Apple Mail convenience: the undocumented
-    /// `message:` scheme may fail when Mail no longer has the message locally,
-    /// so a row remains useful activity history even without a working URL.
+    /// The retained incoming messages not in Highlighted Emails, newest first.
+    /// Shows a page of ten, and its "Show More" footer adds ten more per tap
+    /// until every message shows. The subtitle gives their count and the date
+    /// of the oldest. Message links are a best-effort Apple Mail convenience:
+    /// the undocumented `message:` scheme may fail when Mail no longer has the
+    /// message locally, so a row remains useful activity history even without
+    /// a working URL.
     @ViewBuilder
     private var recentMailSection: some View {
-        if !unsavedMailActivities.isEmpty {
-            TitledSection("Recent Email") {
-                ForEach(unsavedMailActivities.prefix(10)) { activity in
+        let activities = unsavedMailActivities
+        if !activities.isEmpty {
+            let total = activities.count
+            let shown = shownRecentMailCount
+            TitledSection(
+                "Recent Email",
+                subtitle: RecentActivityPaging.emailSubtitle(
+                    shown: shown,
+                    total: total,
+                    oldest: activities.map(\.receivedAt).min()
+                )
+            ) {
+                ForEach(activities.prefix(RecentActivityPaging.visibleCount(shown: shown, total: total))) { activity in
                     mailActivityRow(activity)
                         .centeredRowContent()
+                }
+            } footer: {
+                if RecentActivityPaging.hasMore(shown: shown, total: total) {
+                    sectionFooterLink("Show More") {
+                        shownRecentMailCount = RecentActivityPaging.shownCount(
+                            afterShowingMore: shownRecentMailCount
+                        )
+                    }
                 }
             }
         }
@@ -3654,12 +3718,13 @@ struct ContactDetailView: View {
         return (stores, fused.eventLinks, eventUUIDs, fused.placeLinks, linkedPlaces)
     }
 
-    /// Fetch up to 10 EventKit events matched to this contact — either the
-    /// contact appears as an attendee (matched by any email on the card) or the
-    /// event's location text contains one of the contact's street lines. Runs
-    /// on a background queue inside `SyncService.recentEvents`; the awaited
-    /// result resumes on the main actor. No-op when the contact has neither an
-    /// email nor a street address.
+    /// Fetch every EventKit event in the package's search window matched to
+    /// this contact — either the contact appears as an attendee (matched by
+    /// any email on the card) or the event's location text contains one of
+    /// the contact's street lines. No cap: the section pages through them and
+    /// shows their total. Runs on a background queue inside
+    /// `SyncService.recentEvents`; the awaited result resumes on the main
+    /// actor. No-op when the contact has neither an email nor a street address.
     private func fetchRecentEvents(for contact: Contact) async -> [Event] {
         let emails = Set(contact.emailAddresses.map { $0.value })
         // Street lines drive location matching — city/state alone would sweep
@@ -3672,7 +3737,7 @@ struct ContactDetailView: View {
         guard !(emails.isEmpty && addresses.isEmpty) else {
             return []
         }
-        return await service.recentEvents(forEmails: emails, addresses: addresses, limit: 10)
+        return await service.recentEvents(forEmails: emails, addresses: addresses, limit: nil)
     }
 
     /// Fetch the imported guides whose places' addresses contain one of this
