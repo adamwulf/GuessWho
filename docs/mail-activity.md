@@ -19,10 +19,11 @@ Emails the user drops onto a contact are NOT mail activity: they are a separate
 
 Starring a Recent Email row copies its metadata into a highlighted email; the
 automatic activity stays and remains subject to retention. Recent Email hides
-all saved messages using `MailActivity.excludingHighlightedEmails`, then takes
-the ten newest remaining messages. Unstarring removes the saved entry and lets
-a retained automatic message appear again; see [the highlighted-email section
-behavior](highlighted-emails.md#the-section).
+all saved messages using `MailActivity.excludingHighlightedEmails`, then shows
+the ten newest remaining messages, with a **Show More** footer that shows ten
+more per tap until every retained message shows. Unstarring removes the saved
+entry and lets a retained automatic message appear again; see [the
+highlighted-email section behavior](highlighted-emails.md#the-section).
 
 ## Synced format
 
