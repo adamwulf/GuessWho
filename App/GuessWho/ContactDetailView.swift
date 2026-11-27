@@ -1721,29 +1721,26 @@ struct ContactDetailView: View {
         if !fields.isEmpty {
             Section {
                 ForEach(fields, id: \.id) { field in
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(field.field)
-                            .font(.caption).foregroundStyle(.secondary)
-                        if let url = Self.fieldURL(field) {
-                            // A `.url` custom field renders as a tinted, tappable
-                            // link that opens its web address. Non-url fields (and
-                            // any unparseable value) fall back to plain selectable
-                            // text below.
-                            Link(destination: url) {
-                                Text(Self.fieldDisplayValue(field))
-                                    .font(.body)
-                                    .foregroundStyle(.tint)
-                            }
-                        } else {
-                            Text(Self.fieldDisplayValue(field))
-                                .font(.body)
-                                .textSelection(.enabled)
-                        }
-                    }
+                    let displayValue = Self.fieldDisplayValue(field)
+                    SidecarFieldRowContent(
+                        name: field.field,
+                        displayValue: displayValue,
+                        url: Self.fieldURL(field)
+                    )
                     .centeredRowContent()
                     .contextMenu {
+                        // Long-press (iOS) / right-click (Catalyst) Copy. The menu
+                        // claims the long-press, so it's the touch path to copy a
+                        // field's value — a url field's link has no text to select.
+                        if !displayValue.isEmpty {
+                            Button {
+                                UIPasteboard.general.string = displayValue
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
+                        }
                         Button {
-                            fieldDraft = Self.fieldDisplayValue(field)
+                            fieldDraft = displayValue
                             editingField = field
                         } label: {
                             Label("Edit", systemImage: "pencil")
@@ -4149,16 +4146,21 @@ private struct InfoRow: View {
             TappableInfoRow(label: data.label, value: address, url: URL(string: "mailto:\(address)"),
                             stampsInteraction: true, allowsCopy: true, onInteract: onInteract)
         case .url(let urlString):
-            // URL / date taps just open their target — not interactions, no copy.
-            // Present (and open) the https-normalized form; the stored value on
-            // the contact is left untouched.
+            // URL taps just open the web address — not an interaction — but the
+            // row gets the same quick Copy as phone/email (hover button on
+            // Catalyst, leading swipe on iOS). Its `onInteract` is the default
+            // no-op, so Copy doesn't stamp. Present (and open, and copy) the
+            // https-normalized form; the stored value on the contact is left
+            // untouched.
             let displayURL = httpsDisplayURLString(urlString)
             TappableInfoRow(label: data.label, value: displayURL, url: URL(string: displayURL),
-                            stampsInteraction: false, allowsCopy: false)
+                            stampsInteraction: false, allowsCopy: true)
         case .link(let title, let urlString):
-            // Same tappable treatment as `.url`, but the row reads as the
-            // ACTION (`title`) while `value` stays the URL, so Copy and the
-            // "Open in Safari" context item still get the real target.
+            // Opens like `.url` (no stamp), but the row reads as the ACTION
+            // (`title`) while `value` stays the URL, so the context menu's Copy
+            // and "Open in Safari" still get the real target. No quick (hover /
+            // swipe) Copy: this is a synthesized search action, not one of the
+            // contact's own web addresses.
             TappableInfoRow(label: data.label, value: urlString, displayValue: title,
                             url: URL(string: urlString),
                             stampsInteraction: false, allowsCopy: false)
@@ -4280,8 +4282,9 @@ private struct InfoRow: View {
 ///   before opening the URL, so a call/email registers as an interaction. URL /
 ///   date rows leave this off — opening a website or a calendar date isn't an
 ///   interaction with the person (per product).
-/// - `allowsCopy` (phone / email): adds a "Copy" affordance that copies the RAW
-///   value (the number / address, never the label) and also stamps interacted.
+/// - `allowsCopy` (phone / email / url): adds a "Copy" affordance that copies
+///   the RAW value (the number / address / web address, never the label) and
+///   runs `onInteract` (a stamp for phone / email, a no-op for url).
 ///   Platform-specific:
 ///     • Mac Catalyst — a trailing Copy button revealed ON HOVER (Apple's Mac
 ///       Contacts shows row actions on hover).
@@ -4323,7 +4326,7 @@ private struct TappableInfoRow: View {
                 // stamp lastInteracted (their `onInteract` is wired); url/date have
                 // a no-op `onInteract`, so those just copy. This is the uniform
                 // long-press path; the hover/swipe affordances above stay as the
-                // platform-native quick copy for phone/email.
+                // platform-native quick copy for phone/email/url.
                 .contextMenu {
                     Button {
                         copy()
@@ -4371,19 +4374,12 @@ private struct TappableInfoRow: View {
                 #if targetEnvironment(macCatalyst)
                 if allowsCopy {
                     Spacer(minLength: 8)
-                    // Trailing Copy button, revealed on hover. `opacity` (not a
-                    // conditional insert) keeps the row height stable as it fades
-                    // in/out. It lives INSIDE the outer Button's label, but as its
-                    // own `.borderless` Button claims a separate hit region: a tap
-                    // on the Copy glyph copies + stamps and does NOT propagate to
-                    // the outer row-open Button.
-                    Button(action: copy) {
-                        Image(systemName: "doc.on.doc")
-                            .foregroundStyle(.tint)
-                    }
-                    .buttonStyle(.borderless)
-                    .opacity(isHovering ? 1 : 0)
-                    .accessibilityLabel("Copy")
+                    // Trailing Copy button, revealed on hover. It lives INSIDE
+                    // the outer Button's label, but as its own `.borderless`
+                    // Button claims a separate hit region: a tap on the Copy
+                    // glyph runs `copy()` and does NOT propagate to the outer
+                    // row-open Button.
+                    HoverCopyButton(isVisible: isHovering, action: copy)
                 }
                 #endif
             }
@@ -4406,7 +4402,8 @@ private struct TappableInfoRow: View {
         }
     }
 
-    /// Copy the RAW value to the system pasteboard and stamp the interaction.
+    /// Copy the RAW value to the system pasteboard, then run `onInteract` — a
+    /// stamp for phone / email, a no-op for url / date.
     private func copy() {
         UIPasteboard.general.string = value
         onInteract()
@@ -4458,6 +4455,78 @@ private extension View {
         #endif
     }
 }
+
+/// One read-only custom-field row: the field name above its value. A `.url`
+/// field (`url` non-nil) renders its value as a tinted link that opens the web
+/// address and, on Mac Catalyst, reveals the same trailing Copy button on hover
+/// as the Contacts url rows (`TappableInfoRow`). Any other field — or an
+/// unparseable url — is plain selectable text. The caller owns the long-press
+/// / right-click menu (Copy, Edit, Delete).
+private struct SidecarFieldRowContent: View {
+    let name: String
+    let displayValue: String
+    let url: URL?
+
+    // Drives the Catalyst hover-reveal of the Copy button; `.onHover` only
+    // fires where a pointer exists, and the button is Catalyst-only.
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(.caption).foregroundStyle(.secondary)
+                if let url {
+                    Link(destination: url) {
+                        Text(displayValue)
+                            .font(.body)
+                            .foregroundStyle(.tint)
+                    }
+                } else {
+                    Text(displayValue)
+                        .font(.body)
+                        .textSelection(.enabled)
+                }
+            }
+            #if targetEnvironment(macCatalyst)
+            if url != nil {
+                Spacer(minLength: 8)
+                // Its own `.borderless` hit region (see `HoverCopyButton`), so
+                // a click copies without opening the `Link`.
+                HoverCopyButton(isVisible: isHovering) {
+                    UIPasteboard.general.string = displayValue
+                }
+            }
+            #endif
+        }
+        #if targetEnvironment(macCatalyst)
+        .onHover { isHovering = $0 }
+        #endif
+    }
+}
+
+#if targetEnvironment(macCatalyst)
+/// The trailing Copy glyph that Catalyst detail rows reveal on hover
+/// (`TappableInfoRow`, `SidecarFieldRowContent`). One view so every row's
+/// button looks and behaves the same. `.borderless` is load-bearing: it gives
+/// the glyph its own hit region, so a click copies without also firing the
+/// row's Button / Link. `opacity` (not a conditional insert) keeps the row
+/// height stable as it shows and hides.
+private struct HoverCopyButton: View {
+    let isVisible: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "doc.on.doc")
+                .foregroundStyle(.tint)
+        }
+        .buttonStyle(.borderless)
+        .opacity(isVisible ? 1 : 0)
+        .accessibilityLabel("Copy")
+    }
+}
+#endif
 
 private struct AddressRow: View {
     let label: String
