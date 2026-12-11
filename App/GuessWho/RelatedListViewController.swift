@@ -210,6 +210,9 @@ final class RelatedListViewController: UIViewController {
         tableView = NonFloatingHeaderTableView(frame: .zero, style: .plain)
         tableView.translatesAutoresizingMaskIntoConstraints = false
         tableView.delegate = self
+        // Selecting a row pushes a whole new list, so the arrow keys move
+        // only the keyboard focus; Return opens the focused row.
+        tableView.selectionFollowsFocus = false
         tableView.rowHeight = UITableView.automaticDimension
         tableView.estimatedRowHeight = 56
         tableView.register(RelatedCell.self, forCellReuseIdentifier: RelatedCell.reuseID)
