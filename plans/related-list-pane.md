@@ -2,8 +2,26 @@
 
 ## Status (2026-12-11)
 
-IN PROGRESS on `agent/related-list-pane`. Catalyst only: the iPhone and
-iPad tab shell has no middle pane.
+BUILT on `agent/related-list-pane`, not merged; awaiting review and a hand
+check on Catalyst. Catalyst only: the iPhone and iPad tab shell has no
+middle pane.
+
+### Verification so far
+
+- `RelatedListTests` (18 tests, the section builder): passed under
+  `swift test` in a throwaway SwiftPM package that compiles
+  `RelatedList.swift` and `NavigationReferences.swift` as a `GuessWho` module.
+  The hosted `GuessWhoTests` bundle could not run in the agent's sandbox: no
+  signing account or profile there, and the bundle builds only for Catalyst.
+- The app target compiles and links for Mac Catalyst
+  (`CODE_SIGNING_ALLOWED=NO` plus sandbox-off flags). The build then stops at
+  the nested "Build and Embed guesswho-cli" script, which hits the same
+  sandbox limit.
+- **Not yet seen running.** Hand check owed: a favorite person, organization,
+  and department in the sidebar; drill into each kind of row; Back; the
+  focus row's click; the People or Organizations sidebar row afterwards
+  (it should mount the full list); and an unsaved card edit when clicking a
+  related row (it should ask first).
 
 ### Decisions locked (2026-12-11, Adam)
 
