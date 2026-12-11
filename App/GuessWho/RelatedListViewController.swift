@@ -96,7 +96,10 @@ final class RelatedListViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if navigationController?.viewControllers.contains(self) == true, !isMovingFromParent {
+        // A push has already made the new list the top one by now. Hiding the
+        // column, or replacing the whole column, leaves this list on top, and
+        // its next appearance must not count as a return.
+        if let nav = navigationController, nav.viewControllers.contains(self), nav.topViewController !== self {
             isCoveredByPush = true
         }
     }
@@ -327,11 +330,18 @@ private final class RelatedCell: UITableViewCell {
         iconView.image = nil
     }
 
+    /// The focus row's resting tint is read from `tintColor` (the accent
+    /// color), so redraw it when that changes.
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        setNeedsUpdateConfiguration()
+    }
+
     override func updateConfiguration(using state: UICellConfigurationState) {
         var background = UIBackgroundConfiguration.listCell().updated(for: state)
         let isActive = state.isSelected || state.isHighlighted
         if isActive || isFocus {
-            background.backgroundColor = isActive ? .tintColor : .tintColor.withAlphaComponent(0.15)
+            background.backgroundColor = isActive ? .tintColor : tintColor.withAlphaComponent(0.15)
             background.cornerRadius = 8
             background.backgroundInsets = NSDirectionalEdgeInsets(top: 2, leading: 10, bottom: 2, trailing: 10)
         }
@@ -398,7 +408,6 @@ private final class RelatedCell: UITableViewCell {
         let diameter: CGFloat = isFocus ? 40 : 28
         iconWidth.constant = diameter
         iconHeight.constant = diameter
-        iconView.layer.cornerRadius = diameter / 2
 
         if isFocus {
             nameLabel.font = .preferredFont(forTextStyle: .headline)
@@ -426,6 +435,7 @@ private final class RelatedCell: UITableViewCell {
     private func showAvatar(of contact: Contact, diameter: CGFloat, photoLoader: ContactPhotoLoader) {
         let id = contact.contactID
         representedID = id
+        iconView.layer.cornerRadius = diameter / 2
         iconView.contentMode = .scaleAspectFill
         iconView.preferredSymbolConfiguration = nil
         iconView.image = ContactAvatarImage.placeholder(for: contact, diameter: diameter)
@@ -451,6 +461,8 @@ private final class RelatedCell: UITableViewCell {
         case .group: name = "person.3"
         case .contact: name = "person.crop.circle"
         }
+        // Not clipped to a circle: the group symbol is wider than it is tall.
+        iconView.layer.cornerRadius = 0
         iconView.contentMode = .scaleAspectFit
         iconView.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: diameter * 0.6)
         iconView.image = UIImage(systemName: name)
