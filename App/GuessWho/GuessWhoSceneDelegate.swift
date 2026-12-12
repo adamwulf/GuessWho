@@ -393,8 +393,8 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         switch selection {
         case .section(let tab):
             showSection(tab, in: split, appDelegate: appDelegate)
-        case .organization(let id):
-            showOrganizationChild(id, in: split, appDelegate: appDelegate)
+        case .organization(let id, let record):
+            showOrganizationChild(id, record: record, in: split, appDelegate: appDelegate)
         case .favorite(let item, let tab):
             showFavoriteChild(item, in: tab, split: split, appDelegate: appDelegate)
         }
@@ -403,13 +403,16 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// An inferred organization row behaves exactly like a favorited
     /// organization row even though it has no `FavoriteListItem` payload: the
     /// organization's related list in the middle pane, its card in the info
-    /// pane.
+    /// pane. `record` is the organization the row shows, which at launch can
+    /// come from the launch cache before `contact(id:)` resolves the id; the
+    /// card opens from it, as a favorited organization's does.
     private func showOrganizationChild(
         _ id: ContactID,
+        record: Contact?,
         in split: UISplitViewController,
         appDelegate: GuessWhoAppDelegate
     ) {
-        let organization = appDelegate.contactsRepository.contact(id: id)
+        let organization = record ?? appDelegate.contactsRepository.contact(id: id)
         mountRelatedList(.contact(id), contact: organization, section: .organizations, in: split, appDelegate: appDelegate)
     }
 

@@ -9,7 +9,9 @@ enum SidebarSelection {
     case section(SidebarTab)
     /// An inferred organization parent has no favorite payload of its own, so
     /// route it by the same opaque contact identity the Organizations list uses.
-    case organization(ContactID)
+    /// `record` is the organization the row shows. At launch it can come from
+    /// the launch cache, before `contact(id:)` resolves the id.
+    case organization(ContactID, record: Contact?)
     /// The resolved favorite plus the section it hangs under, so the scene can
     /// mount that section's list and select the record's row in it.
     case favorite(FavoriteListItem, in: SidebarTab)
@@ -1069,7 +1071,7 @@ extension SidebarViewController: UICollectionViewDelegate {
             guard let favorite = favoriteItemsByID[id], let tab = favoriteSections[id] else { return }
             didSelect(.favorite(favorite, in: tab))
         case .organization(let id):
-            didSelect(.organization(id))
+            didSelect(.organization(id, record: organizationsByID[id] ?? repository.contact(id: id)))
         }
     }
 
