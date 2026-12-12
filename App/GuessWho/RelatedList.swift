@@ -118,12 +118,24 @@ struct RelatedListInput {
         self.focusContact = focusContact
     }
 
+    /// Whether the focus still names something: a contact focus whose record
+    /// is gone shows "Unavailable" and has nothing related.
+    var focusResolves: Bool {
+        switch focus {
+        case .contact: focusContact != nil
+        case .department, .group: true
+        }
+    }
+
     /// This input with `previous`'s slow reads (links, groups, a group's
-    /// members) when `previous` was for the same focus. A reload shows what
-    /// the contact cache answers at once without first dropping the sections
-    /// that are still being read; the new reads replace these when they land.
+    /// members) when `previous` was for the same focus and the focus still
+    /// resolves. A reload shows what the contact cache answers at once
+    /// without first dropping the sections that are still being read; the
+    /// new reads replace these when they land. A focus that is gone keeps
+    /// none: its old links and groups would otherwise stay on screen, since
+    /// there is nothing left to read them again for.
     func keepingSlowReads(of previous: RelatedListInput?) -> RelatedListInput {
-        guard let previous, previous.focus == focus else { return self }
+        guard let previous, previous.focus == focus, focusResolves else { return self }
         var input = self
         input.linked = previous.linked
         input.groups = previous.groups

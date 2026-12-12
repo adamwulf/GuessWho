@@ -339,6 +339,24 @@ struct RelatedListTests {
     }
 
     @Test
+    func aDeletedFocusKeepsNoLinksOrGroupsFromBeforeItWent() {
+        let ada = person("Ada")
+        let alan = person("Alan")
+        var previous = RelatedListInput(focus: .contact(ada.contactID), focusContact: ada)
+        previous.linked = [.init(contact: alan, note: "")]
+        previous.groups = [ContactGroup(localID: "g-1", name: "Book Club")]
+
+        // Same focus id, but the record no longer resolves.
+        let gone = RelatedListInput(focus: .contact(ada.contactID), focusContact: nil)
+        let kept = gone.keepingSlowReads(of: previous)
+        #expect(kept.linked.isEmpty)
+        #expect(kept.groups.isEmpty)
+        let sections = RelatedList.sections(for: kept)
+        #expect(kinds(sections) == [.focus])
+        #expect(sections[0].rows[0].title == "Unavailable")
+    }
+
+    @Test
     func aReloadForAnotherFocusKeepsNothing() {
         let ada = person("Ada")
         let alan = person("Alan")

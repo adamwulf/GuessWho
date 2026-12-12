@@ -51,7 +51,12 @@ struct RelatedListLoader {
         var input = input
         switch input.focus {
         case .contact(let id):
-            guard let contact = input.focusContact else { return input }
+            guard let contact = input.focusContact else {
+                // The record is gone: nothing is related to it any more.
+                input.linked = []
+                input.groups = []
+                return input
+            }
             async let links = repository.links(for: id)
             async let groups = repository.groups(containing: contact)
             // Oldest link first, as on the card.
