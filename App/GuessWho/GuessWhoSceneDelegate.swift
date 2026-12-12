@@ -393,26 +393,27 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         switch selection {
         case .section(let tab):
             showSection(tab, in: split, appDelegate: appDelegate)
-        case .organization(let id):
-            showOrganizationChild(id, in: split, appDelegate: appDelegate)
+        case .organization(let id, let record):
+            showOrganizationChild(id, record: record, in: split, appDelegate: appDelegate)
         case .favorite(let item, let tab):
             showFavoriteChild(item, in: tab, split: split, appDelegate: appDelegate)
         }
     }
 
     /// An inferred organization row behaves exactly like a favorited
-    /// organization row even though it has no `FavoriteListItem` payload.
+    /// organization row even though it has no `FavoriteListItem` payload: the
+    /// organization's related list in the middle pane, its card in the info
+    /// pane. `record` is the organization the row shows, which at launch can
+    /// come from the launch cache before `contact(id:)` resolves the id; the
+    /// card opens from it, as a favorited organization's does.
     private func showOrganizationChild(
         _ id: ContactID,
+        record: Contact?,
         in split: UISplitViewController,
         appDelegate: GuessWhoAppDelegate
     ) {
-        mountedSection = .organizations
-        noteSectionShown(.organizations)
-        let list = installOrganizationsList(in: split, appDelegate: appDelegate)
-        guard let organization = appDelegate.contactsRepository.contact(id: id) else { return }
-        list.select(contactID: id)
-        showContactDetail(contact: organization, appDelegate: appDelegate)
+        let organization = record ?? appDelegate.contactsRepository.contact(id: id)
+        mountRelatedList(.contact(id), contact: organization, section: .organizations, in: split, appDelegate: appDelegate)
     }
 
     /// Mount a section's list in the supplementary column and reset the detail
@@ -485,14 +486,19 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
-    /// A favorite child does exactly what clicking that same record's row in its
-    /// section list does — no more, no less: the FULL section list lands in the
-    /// supplementary column with the record's row selected and scrolled into
-    /// view, and the record's detail replaces the secondary column. A group
-    /// child shows its members in the secondary column, just like a group row.
+    /// A person, organization, or department child opens a related list: the
+    /// record at the top of the middle pane with what relates to it below,
+    /// and its page in the info pane (`mountRelatedList`).
     ///
-    /// That equivalence is also why state restoration needs no new case: this
-    /// ends in the same (section, record) state as a click through the list.
+    /// Every other child does exactly what clicking that same record's row in
+    /// its section list does — no more, no less: the FULL section list lands
+    /// in the supplementary column with the record's row selected and
+    /// scrolled into view, and the record's detail replaces the secondary
+    /// column. A group child shows its members in the secondary column, just
+    /// like a group row. That equivalence is also why state restoration needs
+    /// no new case: this ends in the same (section, record) state as a click
+    /// through the list. A related list restores the same way: to its
+    /// section's list, with the record open.
     ///
     /// A child whose record hasn't resolved yet (it renders "Unavailable") has
     /// no row to select, so it stops after mounting the section — the user still
@@ -511,41 +517,28 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         switch tab {
         case .people:
-            let list = installPeopleList(in: split, appDelegate: appDelegate)
-            guard let contact = item.contact else { return }
-            list.select(contactID: contact.contactID)
-            showContactDetail(contact: contact, appDelegate: appDelegate)
-
-        case .organizations:
-            let list = installOrganizationsList(in: split, appDelegate: appDelegate)
-            if let department = item.department {
-                // A department favorite performs the same two-level navigation
-                // as tapping that department on the organization page.
-                let organization = department.organization
-                list.select(contactID: organization.contactID)
-                let nav = showContactDetail(contact: organization, appDelegate: appDelegate)
-                let ref = DepartmentReference(
-                    organizationID: organization.contactID,
-                    department: department.department
-                )
-                let repository = appDelegate.contactsRepository
-                if repository.isShowingProvisionalContacts {
-                    // Resolved from the launch cache's rows: the members page
-                    // reads the full cache, so push it once the fetch lands —
-                    // unless this card has been replaced by then.
-                    Task { @MainActor [weak self, weak nav] in
-                        await repository.waitUntilInitialLoadCompletes()
-                        guard let self, let nav, nav.viewIfLoaded?.window != nil else { return }
-                        self.pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
-                    }
-                    return
-                }
-                pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
+            guard let contact = item.contact else {
+                installPeopleList(in: split, appDelegate: appDelegate)
                 return
             }
-            guard let contact = item.contact else { return }
-            list.select(contactID: contact.contactID)
-            showContactDetail(contact: contact, appDelegate: appDelegate)
+            mountRelatedList(.contact(contact.contactID), contact: contact, section: tab, in: split, appDelegate: appDelegate)
+
+        case .organizations:
+            if let department = item.department {
+                let ref = DepartmentReference(
+                    organizationID: department.organization.contactID,
+                    department: department.department
+                )
+                mountRelatedList(
+                    .department(ref), contact: department.organization, section: tab, in: split, appDelegate: appDelegate
+                )
+                return
+            }
+            guard let contact = item.contact else {
+                installOrganizationsList(in: split, appDelegate: appDelegate)
+                return
+            }
+            mountRelatedList(.contact(contact.contactID), contact: contact, section: tab, in: split, appDelegate: appDelegate)
 
         case .events:
             let list = installEventsList(in: split, appDelegate: appDelegate)
@@ -795,6 +788,151 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         split.setViewController(nav, for: .supplementary)
         installDetailPlaceholder(in: split, for: .groups)
         return list
+    }
+
+    // MARK: - Related list (middle pane)
+    //
+    // A sidebar favorite person, organization, or department puts a related
+    // list in the middle pane instead of its section's full list: the record
+    // at the top, then what relates to it (plans/related-list-pane.md). A
+    // row's click pushes that row's related list and shows its page in the
+    // info pane; Back returns to the previous focus and shows it again.
+
+    /// Mount a related list for `focus` as the middle pane's root and show
+    /// the focus's page in the info pane. `contact` is the focus's record
+    /// (for a department, its organization's) when the caller has it, which
+    /// may come from the launch cache.
+    ///
+    /// The middle pane no longer holds `section`'s list, so `mountedSection`
+    /// clears: a click on that section's sidebar row then mounts the full
+    /// list rather than keeping this one. Restoration still records
+    /// `section`, and the card's own record once it shows.
+    private func mountRelatedList(
+        _ focus: RelatedFocus,
+        contact: Contact?,
+        section: SidebarTab,
+        in split: UISplitViewController,
+        appDelegate: GuessWhoAppDelegate
+    ) {
+        mountedSection = nil
+        noteSectionShown(section)
+        // The list takes a record only for a contact focus: it stands in
+        // for that record until the full contacts fetch lands.
+        let focusRecord: Contact? = if case .contact = focus { contact } else { nil }
+        let list = makeRelatedList(focus, contact: focusRecord, appDelegate: appDelegate)
+        let nav = UINavigationController(rootViewController: list)
+        // Every pop goes through the Back button's gated action
+        // (`makeRelatedList`); a gesture would pop before asking. Both the
+        // edge pan and the content pan (Mac Catalyst 26) can pop.
+        nav.interactivePopGestureRecognizer?.isEnabled = false
+        nav.interactiveContentPopGestureRecognizer?.isEnabled = false
+        split.setViewController(nav, for: .supplementary)
+        showRelatedFocus(focus, contact: contact, appDelegate: appDelegate)
+    }
+
+    private func makeRelatedList(
+        _ focus: RelatedFocus,
+        contact: Contact?,
+        appDelegate: GuessWhoAppDelegate
+    ) -> RelatedListViewController {
+        let list = RelatedListViewController(
+            focus: focus,
+            focusContact: contact,
+            repository: appDelegate.contactsRepository,
+            photoLoader: appDelegate.contactPhotoLoader,
+            favoritesStore: appDelegate.favoritesStore
+        )
+        // Ask about unsaved edits before the push, so Keep Editing leaves the
+        // middle pane as it was.
+        list.didSelectTarget = { [weak self, weak list] target, contact in
+            self?.confirmingDiscard { scene in
+                guard let nav = list?.navigationController else { return }
+                let next = scene.makeRelatedList(target, contact: contact, appDelegate: appDelegate)
+                next.navigationItem.backAction = scene.relatedListBackAction(for: next)
+                nav.pushViewController(next, animated: true)
+                scene.showRelatedFocus(target, contact: contact, appDelegate: appDelegate)
+            }
+        }
+        list.didSelectFocus = { [weak self] focus, contact in
+            self?.confirmingDiscard { $0.showRelatedFocus(focus, contact: contact, appDelegate: appDelegate) }
+        }
+        // Back has already asked (`relatedListBackAction`); after Discard
+        // nothing is unsaved, so this shows the focus without asking again.
+        list.didReturnToFocus = { [weak self] focus, contact in
+            self?.confirmingDiscard { $0.showRelatedFocus(focus, contact: contact, appDelegate: appDelegate) }
+        }
+        return list
+    }
+
+    /// The Back button of a pushed related list: ask about unsaved edits in
+    /// the info pane BEFORE popping, so Keep Editing leaves both panes as
+    /// they were. Only pushed lists get it; on the root it would add a Back
+    /// button. The list below then shows its focus in the info pane when it
+    /// is on top again (`didReturnToFocus`).
+    private func relatedListBackAction(for list: RelatedListViewController) -> UIAction {
+        UIAction { [weak self, weak list] _ in
+            self?.confirmingDiscard { _ in
+                guard let list, let nav = list.navigationController, nav.topViewController === list else { return }
+                nav.popViewController(animated: true)
+            }
+        }
+    }
+
+    /// The info pane for a related list's focus: a person's or
+    /// organization's card, a department's members on its organization's
+    /// card, or a group's members. Callers ask about unsaved edits first.
+    private func showRelatedFocus(_ focus: RelatedFocus, contact: Contact?, appDelegate: GuessWhoAppDelegate) {
+        guard let split else { return }
+        switch focus {
+        case .contact(let id):
+            guard let contact = contact ?? appDelegate.contactsRepository.contact(id: id) else {
+                installDetailPlaceholder(in: split, for: restorationState?.section ?? .people)
+                syncSelectionToTop(nil)
+                return
+            }
+            showContactDetail(contact: contact, appDelegate: appDelegate)
+
+        case .department(let ref):
+            // The organization's card with the department's members pushed on
+            // it, as a department favorite has always opened: the info pane's
+            // Back returns to the organization. `contact` is the organization
+            // here, when the caller has it.
+            let repository = appDelegate.contactsRepository
+            guard let organization = contact ?? repository.contact(id: ref.organizationID),
+                  let nav = showContactDetail(contact: organization, appDelegate: appDelegate) else {
+                installDetailPlaceholder(in: split, for: .organizations)
+                syncSelectionToTop(nil)
+                return
+            }
+            guard repository.isShowingProvisionalContacts else {
+                pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
+                return
+            }
+            // Resolved from the launch cache's rows: the members page reads
+            // the full cache, so push it once the fetch lands, unless this
+            // card has been replaced by then.
+            Task { @MainActor [weak self, weak nav] in
+                await repository.waitUntilInitialLoadCompletes()
+                guard let self, let nav, self.split?.viewController(for: .secondary) === nav else { return }
+                self.pushCatalystDepartmentMembers(ref: ref, on: nav, appDelegate: appDelegate)
+            }
+
+        case .group(let group):
+            // Open the group as it is now. One the complete group cache no
+            // longer has was deleted: show the placeholder rather than a
+            // members page that would only close itself again.
+            let repository = appDelegate.contactsRepository
+            guard repository.hasAuthoritativeGroupCache else {
+                showGroupMembers(scope: .group(group), appDelegate: appDelegate)
+                return
+            }
+            guard let live = repository.group(localID: group.localID) else {
+                installDetailPlaceholder(in: split, for: .groups)
+                syncSelectionToTop(nil)
+                return
+            }
+            showGroupMembers(scope: .group(live), appDelegate: appDelegate)
+        }
     }
 
     /// Replace the secondary column with a group or folder's members. Reuse

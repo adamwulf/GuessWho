@@ -122,6 +122,36 @@ public extension Notification.Name {
     /// in production).
     static let contactsRepositoryHighlightedEmailsDidChange =
         Notification.Name("ContactsRepositoryHighlightedEmailsDidChange")
+
+    /// Posted after `ContactsRepository.renameDepartment(from:to:in:)` renamed
+    /// a department, i.e. rewrote at least one person's department field. A
+    /// department has no identity but its name, so a view showing one by name
+    /// (a list focused on it) must take the new name from this post; the
+    /// `.contactsRepositoryDidReload` that follows only says the records
+    /// changed. Every rename funnels through that method (the app's Edit
+    /// button and the MCP rename tool), and this is posted before that
+    /// reload, on the repository's injected notification center.
+    ///
+    /// **userInfo** — see `ContactsRepositoryDepartmentDidRenameKey`:
+    /// - `.organizationID` (`ContactID`) — the organization, as the caller
+    ///   passed it. Resolve both it and the id you hold through
+    ///   `contact(id:)` before comparing: one may predate the organization's
+    ///   GuessWho ID.
+    /// - `.oldName` / `.newName` (`String`) — the old name as the caller gave
+    ///   it, and the new name trimmed. Department names match trimmed and
+    ///   case-insensitively.
+    static let contactsRepositoryDepartmentDidRename =
+        Notification.Name("ContactsRepositoryDepartmentDidRename")
+}
+
+/// userInfo keys for `.contactsRepositoryDepartmentDidRename`.
+public enum ContactsRepositoryDepartmentDidRenameKey {
+    /// `ContactID` — the organization whose department was renamed.
+    public static let organizationID = "organizationID"
+    /// `String` — the department's old name, as the caller gave it.
+    public static let oldName = "oldName"
+    /// `String` — the department's new name, trimmed.
+    public static let newName = "newName"
 }
 
 /// userInfo keys for `.contactsRepositoryMailActivityDidChange`.
@@ -5978,12 +6008,24 @@ public final class ContactsRepository: NSObject {
         }
 
         // Refresh every edited record into one working copy so the indexes
-        // rebuild exactly once, then post a single reload.
+        // rebuild exactly once, then post a single reload — after the rename
+        // itself, so a view showing the department by name follows it first.
         var working = contacts
         for localID in editedLocalIDs {
             await refetch(localID: localID, into: &working)
         }
         setContacts(working)
+        if !editedLocalIDs.isEmpty {
+            notificationCenter.post(
+                name: .contactsRepositoryDepartmentDidRename,
+                object: self,
+                userInfo: [
+                    ContactsRepositoryDepartmentDidRenameKey.organizationID: organization.contactID,
+                    ContactsRepositoryDepartmentDidRenameKey.oldName: oldName,
+                    ContactsRepositoryDepartmentDidRenameKey.newName: trimmedNew,
+                ]
+            )
+        }
         postDidReload()
         return editedLocalIDs.count
     }
