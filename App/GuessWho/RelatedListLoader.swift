@@ -2,34 +2,34 @@ import Contacts
 import Foundation
 import GuessWhoSync
 
-/// Reads one focus's relationships from the repository and hands them to
-/// `RelatedList`, which arranges them into the related list's sections. The
-/// sources are the ones the record's card already shows (see
-/// `plans/related-list-pane.md`); nothing here writes or mints identity.
+/// Reads one focus's relationships from the repository for `RelatedList`,
+/// which arranges them into the related list's sections. The sources are the
+/// ones the record's card already shows (see `plans/related-list-pane.md`);
+/// nothing here writes or mints identity.
+///
+/// A load is two steps, so the list can show at once what it can: the
+/// contact-cache reads (`immediateInput`), then the slow ones, which read
+/// the links on disk and walk the Contacts groups (`completedInput`).
 @MainActor
 struct RelatedListLoader {
     let repository: ContactsRepository
 
-    /// The sections for `focus`. The contact-cache reads are synchronous;
-    /// the link and group reads are async.
+    /// Everything the in-memory contact cache answers: the focus row and,
+    /// for a contact or a department, every section but links and groups.
     ///
     /// `opening` is the record the list was opened with, for a contact focus.
     /// It stands in for the record only while the contacts are still the
     /// launch cache's rows, which `contact(id:)` doesn't read; the list
     /// reloads when the full fetch lands. After that, a record that is gone
     /// reads "Unavailable".
-    func sections(for focus: RelatedFocus, opening: Contact? = nil) async -> [RelatedSection] {
-        RelatedList.sections(for: await input(for: focus, opening: opening))
-    }
-
-    private func input(for focus: RelatedFocus, opening: Contact?) async -> RelatedListInput {
+    func immediateInput(for focus: RelatedFocus, opening: Contact?) -> RelatedListInput {
         switch focus {
         case .contact(let id):
             let provisional = repository.isShowingProvisionalContacts ? opening : nil
             guard let contact = repository.contact(id: id) ?? provisional else {
                 return RelatedListInput(focus: focus, focusContact: nil)
             }
-            return await input(for: contact)
+            return immediateInput(for: contact)
 
         case .department(let ref):
             var input = RelatedListInput(focus: focus, focusContact: nil)
@@ -39,20 +39,47 @@ struct RelatedListLoader {
             }
             return input
 
-        case .group(let group):
-            var input = RelatedListInput(focus: focus, focusContact: nil)
-            input.members = await repository.members(ofGroup: group.localID)
-            return input
+        case .group:
+            return RelatedListInput(focus: focus, focusContact: nil)
         }
     }
 
-    private func input(for contact: Contact) async -> RelatedListInput {
+    /// `input` with the slow reads done: a contact's links and groups (read
+    /// together), or a group's members. Each replaces whatever `input`
+    /// carried over from an earlier load (`keepingSlowReads`).
+    func completedInput(_ input: RelatedListInput) async -> RelatedListInput {
+        var input = input
+        switch input.focus {
+        case .contact(let id):
+            guard let contact = input.focusContact else { return input }
+            async let links = repository.links(for: id)
+            async let groups = repository.groups(containing: contact)
+            // Oldest link first, as on the card.
+            let sortedLinks = await links.sorted {
+                ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString)
+            }
+            input.linked = sortedLinks.flatMap { link in
+                repository.linkedContacts(of: link, for: id).compactMap { participant in
+                    participant.map { RelatedListInput.LinkedParticipant(contact: $0, note: link.note) }
+                }
+            }
+            input.groups = await groups
+
+        case .department:
+            break
+
+        case .group(let group):
+            input.members = await repository.members(ofGroup: group.localID)
+        }
+        return input
+    }
+
+    private func immediateInput(for contact: Contact) -> RelatedListInput {
         // Key the focus on the record's current id, not the one the caller
         // held: a token taken before the record was reconciled carries no
         // GuessWho ID, so it would not equal the record's own rows elsewhere
         // and the focus would slip into its own list.
-        let id = contact.contactID
-        var input = RelatedListInput(focus: .contact(id), focusContact: contact)
+        var input = RelatedListInput(focus: .contact(contact.contactID), focusContact: contact)
 
         switch contact.contactType {
         case .person:
@@ -67,18 +94,6 @@ struct RelatedListLoader {
         input.referencedBy = repository.contactsReferencing(contact: contact).map {
             RelatedListInput.Relation(contact: $0.contact, label: Self.localizedLabel($0.label))
         }
-
-        // Oldest link first, as on the card.
-        let links = await repository.links(for: id).sorted {
-            ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString)
-        }
-        input.linked = links.flatMap { link in
-            repository.linkedContacts(of: link, for: id).compactMap { participant in
-                participant.map { RelatedListInput.LinkedParticipant(contact: $0, note: link.note) }
-            }
-        }
-
-        input.groups = await repository.groups(containing: contact)
         return input
     }
 

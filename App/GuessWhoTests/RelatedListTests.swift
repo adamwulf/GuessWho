@@ -314,6 +314,42 @@ struct RelatedListTests {
         #expect(rows.last?.caption == "Engineer")
     }
 
+    // MARK: - Slow reads kept across a reload
+
+    @Test
+    func aReloadKeepsTheLastLinksGroupsAndMembersOfTheSameFocus() {
+        let ada = person("Ada")
+        let alan = person("Alan")
+        let group = ContactGroup(localID: "g-1", name: "Book Club")
+        var previous = RelatedListInput(focus: .contact(ada.contactID), focusContact: ada)
+        previous.linked = [.init(contact: alan, note: "met")]
+        previous.groups = [group]
+        previous.members = [alan]
+        previous.people = [alan]
+
+        var fresh = RelatedListInput(focus: .contact(ada.contactID), focusContact: ada)
+        fresh.people = []
+        let kept = fresh.keepingSlowReads(of: previous)
+
+        #expect(kept.linked.map(\.contact) == [alan])
+        #expect(kept.groups == [group])
+        #expect(kept.members == [alan])
+        // What the contact cache answers at once is the fresh read's.
+        #expect(kept.people.isEmpty)
+    }
+
+    @Test
+    func aReloadForAnotherFocusKeepsNothing() {
+        let ada = person("Ada")
+        let alan = person("Alan")
+        var previous = RelatedListInput(focus: .contact(alan.contactID), focusContact: alan)
+        previous.groups = [ContactGroup(localID: "g-1", name: "Book Club")]
+
+        let fresh = RelatedListInput(focus: .contact(ada.contactID), focusContact: ada)
+        #expect(fresh.keepingSlowReads(of: previous).groups.isEmpty)
+        #expect(fresh.keepingSlowReads(of: nil).groups.isEmpty)
+    }
+
     // MARK: - Department rename
 
     @Test

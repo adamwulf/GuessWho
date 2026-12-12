@@ -42,11 +42,19 @@ final class RelatedListViewController: UIViewController {
     /// reads each row's display data here.
     private var rowsByID: [RelatedRow.ID: RelatedRow] = [:]
 
-    /// Bumped by every load, so a slower, older load can't overwrite a newer
-    /// one's rows.
-    private var loadGeneration = 0
     private var hasLoaded = false
     private var needsReload = false
+    /// The latest load whose slow reads finished, so the next load can show
+    /// them until its own land (`RelatedListInput.keepingSlowReads`).
+    private var lastCompleteInput: RelatedListInput?
+
+    /// The slow half of the latest load, cancelled when a newer load starts
+    /// or the list goes away, so a superseded load neither applies its rows
+    /// nor starts its group walk. Written on main; read in `deinit` only to
+    /// cancel, after main is done with the list.
+    private nonisolated(unsafe) var loadTask: Task<Void, Never>?
+    /// A reload waiting out a burst of change notifications.
+    private nonisolated(unsafe) var pendingReload: Task<Void, Never>?
 
     /// Set when the list disappears while it is still on its nav stack: a
     /// list was pushed above it. Its next appearance is then a return.
@@ -80,6 +88,8 @@ final class RelatedListViewController: UIViewController {
     }
 
     deinit {
+        loadTask?.cancel()
+        pendingReload?.cancel()
         for observer in observers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -131,37 +141,56 @@ final class RelatedListViewController: UIViewController {
     func departmentRenamed(in organizationID: ContactID, from old: String, to new: String) {
         guard let renamed = focus.renamingDepartment(in: organizationID, from: old, to: new) else { return }
         focus = renamed
-        reloadOrDefer()
+        scheduleReload()
     }
 
     // MARK: - Loading
 
-    /// A change that reached the list while it was off screen (under a
-    /// pushed list): load once when it appears again, instead of on every
-    /// change, since each load reads every link on disk.
-    private func reloadOrDefer() {
+    /// Reload after a change notification. Changes come in bursts (one edit
+    /// can post several), and a load reads every link on disk and walks the
+    /// Contacts groups, so a burst becomes one load a moment later. A list
+    /// off screen (under a pushed list) loads once when it appears again.
+    private func scheduleReload() {
         guard viewIfLoaded?.window != nil else {
             needsReload = true
             return
         }
-        reload(animated: true)
-    }
-
-    private func reload(animated: Bool) {
-        needsReload = false
-        loadGeneration += 1
-        let generation = loadGeneration
-        let focus = focus
-        let focusContact = focusContact
-        Task { @MainActor [weak self, loader] in
-            let sections = await loader.sections(for: focus, opening: focusContact)
-            guard let self, generation == self.loadGeneration else { return }
-            self.apply(sections, animated: animated && self.hasLoaded)
-            self.hasLoaded = true
+        pendingReload?.cancel()
+        pendingReload = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch {
+                return // A newer change replaced this wait; it reloads instead.
+            }
+            self?.reload(animated: true)
         }
     }
 
-    private func apply(_ sections: [RelatedSection], animated: Bool) {
+    /// Show what the contact cache answers at once, keeping the last load's
+    /// links and groups on screen, then replace those when the slow reads
+    /// land. A newer load cancels this one's slow half.
+    private func reload(animated: Bool) {
+        needsReload = false
+        pendingReload?.cancel()
+        pendingReload = nil
+        loadTask?.cancel()
+
+        let input = loader.immediateInput(for: focus, opening: focusContact)
+            .keepingSlowReads(of: lastCompleteInput)
+        apply(RelatedList.sections(for: input), animated: animated && hasLoaded, phase: "immediate")
+        hasLoaded = true
+
+        loadTask = Task { @MainActor [weak self, loader] in
+            let complete = await loader.completedInput(input)
+            guard !Task.isCancelled, let self else { return }
+            self.lastCompleteInput = complete
+            self.apply(RelatedList.sections(for: complete), animated: true, phase: "complete")
+        }
+    }
+
+    /// `phase` is for the log only: "immediate" (contact cache) or
+    /// "complete" (with links and groups).
+    private func apply(_ sections: [RelatedSection], animated: Bool, phase: String) {
         if let focusRow = sections.first(where: { $0.kind == .focus })?.rows.first {
             focus = focusRow.target
             focusContact = focusRow.contact
@@ -186,6 +215,7 @@ final class RelatedListViewController: UIViewController {
         rowsByID = byID
         dataSource.apply(snapshot, animatingDifferences: animated)
         Self.log.debug("related list loaded", [
+            "phase": phase,
             "sections": sections.count,
             "rows": byID.count,
         ])
@@ -201,7 +231,7 @@ final class RelatedListViewController: UIViewController {
         for name in names {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.reloadOrDefer()
+                    self?.scheduleReload()
                 }
             })
         }

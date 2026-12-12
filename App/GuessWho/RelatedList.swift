@@ -117,6 +117,19 @@ struct RelatedListInput {
         self.focus = focus
         self.focusContact = focusContact
     }
+
+    /// This input with `previous`'s slow reads (links, groups, a group's
+    /// members) when `previous` was for the same focus. A reload shows what
+    /// the contact cache answers at once without first dropping the sections
+    /// that are still being read; the new reads replace these when they land.
+    func keepingSlowReads(of previous: RelatedListInput?) -> RelatedListInput {
+        guard let previous, previous.focus == focus else { return self }
+        var input = self
+        input.linked = previous.linked
+        input.groups = previous.groups
+        input.members = previous.members
+        return input
+    }
 }
 
 /// Arranges a focus's relationships into the related list's sections: the
