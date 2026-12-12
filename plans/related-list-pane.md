@@ -33,6 +33,29 @@ middle pane.
 4. A department favorite in the sidebar opens the related list too.
 5. Each section has a header, and empty sections are hidden.
 
+### Review round 1 (2026-12-11, reviewer `review-related-pane`)
+
+All six findings fixed, one commit each:
+
+1. **Back popped before asking about unsaved edits.** A pushed list's Back
+   is now a gated `backAction`, and the middle column's interactive pop is
+   off. Not covered: if the Mac shows the Back button's stack menu, picking
+   an earlier list there pops before the question. The info pane still
+   follows (it asks then), but Keep Editing can't undo the pop.
+2. **A department renamed from its members page left the middle list on the
+   old name.** The members page reports the rename and every related list
+   focused on it follows (`RelatedFocus.renamingDepartment`). A rename made
+   elsewhere (the MCP rename tool) still leaves such a list on the old name.
+3. **Link writes from a card didn't refresh the list in local storage
+   mode.** `ContactLinksStore` posts `.contactLinksDidChange`. Link writes
+   from the MCP tools go through `SyncService` and don't post it.
+4. **An inferred organization row opened no card at a cached launch.** The
+   sidebar selection carries the record it shows.
+5. **Shared names.** The rule is documented under "What counts as related"
+   (same as the card).
+6. **Slow first paint and superseded loads.** Two-step loads, kept slow
+   sections, debounce, and cancellation.
+
 ## What the user sees
 
 Today, clicking a favorite person or organization in the sidebar puts the
