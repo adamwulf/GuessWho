@@ -1,5 +1,15 @@
 import Foundation
 import GuessWhoSync
+import GuessWhoLogging
+
+extension Notification.Name {
+    /// Posted on the main thread after a link write from a card succeeds
+    /// (`ContactLinksStore`). The repository posts no reload for its own link
+    /// writes, and with local storage no file watcher sees them either, so
+    /// this is how other views showing links (the Mac's related list) learn
+    /// a link was added, edited, or removed.
+    static let contactLinksDidChange = Notification.Name("ContactLinksDidChange")
+}
 
 /// App-side alias for the package's `Link` type, so SwiftUI files that
 /// also import `SwiftUI.Link` can spell the contact-to-contact link as
@@ -36,6 +46,8 @@ final class ContactLinksStore {
     private(set) var id: ContactID
 
     private(set) var links: [Link] = []
+
+    private static let log = GuessWhoLog.logger("app.contact-links")
 
     /// Starts EMPTY — the link read walks every link sidecar on disk, so it
     /// is `async` and cannot run in `init`. The builder
@@ -81,7 +93,9 @@ final class ContactLinksStore {
         let result: Link?
         do {
             result = try await repository.addLink(from: id, to: others, note: note)
+            Self.postLinksDidChange()
         } catch {
+            Self.log.error("link add failed", error.logContext(["participants": String(others.count)]))
             result = nil
         }
         reresolve()
@@ -98,8 +112,10 @@ final class ContactLinksStore {
     func setNote(id linkID: UUID, note: String) {
         do {
             try repository.setLinkNote(id: linkID, note: note)
+            Self.postLinksDidChange()
         } catch {
-            // ignore — reload reflects the truth
+            // The reload below shows what was actually stored.
+            Self.log.error("link note edit failed", error.logContext(["linkID": linkID.uuidString]))
         }
         Task { await reload() }
     }
@@ -107,9 +123,15 @@ final class ContactLinksStore {
     func remove(id linkID: UUID) {
         do {
             try repository.removeLink(id: linkID)
+            Self.postLinksDidChange()
         } catch {
-            // ignore — reload reflects the truth
+            // The reload below shows what was actually stored.
+            Self.log.error("link remove failed", error.logContext(["linkID": linkID.uuidString]))
         }
         Task { await reload() }
+    }
+
+    private static func postLinksDidChange() {
+        NotificationCenter.default.post(name: .contactLinksDidChange, object: nil)
     }
 }

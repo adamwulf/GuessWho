@@ -193,7 +193,12 @@ final class RelatedListViewController: UIViewController {
 
     private func observeChanges() {
         let center = NotificationCenter.default
-        for name in [Notification.Name.contactsRepositoryDidReload, .contactsRepositoryGroupMembershipDidChange] {
+        // Link writes from a card post no repository reload, so they have a
+        // notification of their own.
+        let names: [Notification.Name] = [
+            .contactsRepositoryDidReload, .contactsRepositoryGroupMembershipDidChange, .contactLinksDidChange,
+        ]
+        for name in names {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.reloadOrDefer()
