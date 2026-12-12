@@ -44,6 +44,11 @@ final class RelatedListViewController: UIViewController {
 
     private var hasLoaded = false
     private var needsReload = false
+    /// Contact records changed since the last load: the next one redraws
+    /// every row still shown. A new photo changes no field of the `Contact`,
+    /// so its row compares equal and would keep the old avatar; the photo
+    /// loader's cache is already cleared by then (as for the People list).
+    private var recordsChangedSinceLoad = false
     /// The latest load whose slow reads finished, so the next load can show
     /// them until its own land (`RelatedListInput.keepingSlowReads`).
     private var lastCompleteInput: RelatedListInput?
@@ -160,7 +165,10 @@ final class RelatedListViewController: UIViewController {
     /// can post several), and a load reads every link on disk and walks the
     /// Contacts groups, so a burst becomes one load a moment later. A list
     /// off screen (under a pushed list) loads once when it appears again.
-    private func scheduleReload() {
+    /// `recordsChanged` says contact records may have changed, so that load
+    /// redraws every row (`recordsChangedSinceLoad`).
+    private func scheduleReload(recordsChanged: Bool = false) {
+        if recordsChanged { recordsChangedSinceLoad = true }
         guard viewIfLoaded?.window != nil else {
             needsReload = true
             return
@@ -187,7 +195,11 @@ final class RelatedListViewController: UIViewController {
 
         let input = loader.immediateInput(for: focus, opening: focusContact)
             .keepingSlowReads(of: lastCompleteInput)
-        apply(RelatedList.sections(for: input), animated: animated && hasLoaded, phase: "immediate")
+        let redrawAll = recordsChangedSinceLoad
+        recordsChangedSinceLoad = false
+        apply(
+            RelatedList.sections(for: input), animated: animated && hasLoaded, redrawAll: redrawAll, phase: "immediate"
+        )
         hasLoaded = true
 
         loadTask = Task { @MainActor [weak self, loader] in
@@ -198,9 +210,10 @@ final class RelatedListViewController: UIViewController {
         }
     }
 
-    /// `phase` is for the log only: "immediate" (contact cache) or
-    /// "complete" (with links and groups).
-    private func apply(_ sections: [RelatedSection], animated: Bool, phase: String) {
+    /// `redrawAll` redraws every row that stays, not only the ones whose
+    /// data changed. `phase` is for the log only: "immediate" (contact
+    /// cache) or "complete" (with links and groups).
+    private func apply(_ sections: [RelatedSection], animated: Bool, redrawAll: Bool = false, phase: String) {
         if let focusRow = sections.first(where: { $0.kind == .focus })?.rows.first {
             focus = focusRow.target
             focusContact = focusRow.contact
@@ -216,10 +229,11 @@ final class RelatedListViewController: UIViewController {
             }
         }
         // A row whose identity stayed but whose text or record changed (a
-        // rename, a new link note) must redraw too.
+        // rename, a new link note) must redraw too; after a records change,
+        // every row that stays does (a new photo leaves the row equal).
         let changed = snapshot.itemIdentifiers.filter { id in
             guard let old = rowsByID[id] else { return false }
-            return old != byID[id]
+            return redrawAll || old != byID[id]
         }
         snapshot.reconfigureItems(changed)
         rowsByID = byID
@@ -241,10 +255,12 @@ final class RelatedListViewController: UIViewController {
         for name in names {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 // Read the flags here: Notification isn't Sendable.
-                let matters = note.name != .contactsRepositoryDidReload || RelatedList.reloadMatters(note.userInfo)
-                guard matters else { return }
+                let isReload = note.name == .contactsRepositoryDidReload
+                guard !isReload || RelatedList.reloadMatters(note.userInfo) else { return }
+                let recordsChanged = isReload
+                    && ((note.userInfo?[ContactsRepositoryDidReloadKey.contactDataChanged] as? Bool) ?? true)
                 MainActor.assumeIsolated {
-                    self?.scheduleReload()
+                    self?.scheduleReload(recordsChanged: recordsChanged)
                 }
             })
         }
