@@ -816,8 +816,10 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         let list = makeRelatedList(focus, contact: contact, appDelegate: appDelegate)
         let nav = UINavigationController(rootViewController: list)
         // Every pop goes through the Back button's gated action
-        // (`makeRelatedList`); a gesture would pop before asking.
+        // (`makeRelatedList`); a gesture would pop before asking. Both the
+        // edge pan and the content pan (Mac Catalyst 26) can pop.
         nav.interactivePopGestureRecognizer?.isEnabled = false
+        nav.interactiveContentPopGestureRecognizer?.isEnabled = false
         split.setViewController(nav, for: .supplementary)
         showRelatedFocus(focus, contact: contact, appDelegate: appDelegate)
     }
