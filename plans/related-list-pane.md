@@ -125,7 +125,7 @@ Rules:
 | Focus | Info pane |
 |---|---|
 | Person or organization | the card (`ContactDetailView`), as today |
-| Department | the department's members page, the page a department row opens today[^8] |
+| Department | the department's members page[^8], pushed on its organization's card as a department favorite always opened it, so the info pane's Back returns to the organization |
 | Group | the group's members page, the page the Groups section opens today[^9] |
 
 ## Design
