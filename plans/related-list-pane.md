@@ -86,6 +86,12 @@ Rules:
   their own.
 - An organization named only in a company field, with no card of its own,
   is left out. It has no record to focus on.
+- Names match the way the card matches them, so the two panes agree. A
+  related name is only a name, so when two contacts share it: a name this
+  record gives resolves to one of them (the card's `lookupByDisplayName`),
+  and a contact who gives this record's name appears on each homonym's list
+  (`contactsReferencing`). A company name shared by two organization cards
+  resolves to the first, as on the card.
 
 ## Info pane per focus
 

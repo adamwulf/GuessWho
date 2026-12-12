@@ -85,6 +85,13 @@ struct RelatedListLoader {
     /// The people this contact names in its related-name fields, matched by
     /// name the way the card's relation rows match them. A name that matches
     /// no contact has nothing to open, so it is left out.
+    ///
+    /// Two contacts with the same name: a related name is only a name, so it
+    /// can't say which one it means. This keeps the card's rules on purpose,
+    /// so both panes agree: a name this contact gives resolves to ONE of them
+    /// (`lookupByDisplayName`, the last in the cache), while a contact that
+    /// gives this contact's name is listed under each homonym
+    /// (`contactsReferencing`).
     private func outboundRelations(of contact: Contact) -> [RelatedListInput.Relation] {
         guard !contact.contactRelations.isEmpty else { return [] }
         let lookup = repository.lookupByDisplayName()
