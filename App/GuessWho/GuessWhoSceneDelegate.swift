@@ -811,7 +811,11 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         mountedSection = nil
         noteSectionShown(section)
         let list = makeRelatedList(focus, contact: contact, appDelegate: appDelegate)
-        split.setViewController(UINavigationController(rootViewController: list), for: .supplementary)
+        let nav = UINavigationController(rootViewController: list)
+        // Every pop goes through the Back button's gated action
+        // (`makeRelatedList`); a gesture would pop before asking.
+        nav.interactivePopGestureRecognizer?.isEnabled = false
+        split.setViewController(nav, for: .supplementary)
         showRelatedFocus(focus, contact: contact, appDelegate: appDelegate)
     }
 
@@ -833,6 +837,7 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
             self?.confirmingDiscard { scene in
                 guard let nav = list?.navigationController else { return }
                 let next = scene.makeRelatedList(target, contact: contact, appDelegate: appDelegate)
+                next.navigationItem.backAction = scene.relatedListBackAction(for: next)
                 nav.pushViewController(next, animated: true)
                 scene.showRelatedFocus(target, contact: contact, appDelegate: appDelegate)
             }
@@ -840,10 +845,26 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         list.didSelectFocus = { [weak self] focus, contact in
             self?.confirmingDiscard { $0.showRelatedFocus(focus, contact: contact, appDelegate: appDelegate) }
         }
+        // Back has already asked (`relatedListBackAction`); after Discard
+        // nothing is unsaved, so this shows the focus without asking again.
         list.didReturnToFocus = { [weak self] focus, contact in
             self?.confirmingDiscard { $0.showRelatedFocus(focus, contact: contact, appDelegate: appDelegate) }
         }
         return list
+    }
+
+    /// The Back button of a pushed related list: ask about unsaved edits in
+    /// the info pane BEFORE popping, so Keep Editing leaves both panes as
+    /// they were. Only pushed lists get it; on the root it would add a Back
+    /// button. The list below then shows its focus in the info pane when it
+    /// is on top again (`didReturnToFocus`).
+    private func relatedListBackAction(for list: RelatedListViewController) -> UIAction {
+        UIAction { [weak self, weak list] _ in
+            self?.confirmingDiscard { _ in
+                guard let list, let nav = list.navigationController, nav.topViewController === list else { return }
+                nav.popViewController(animated: true)
+            }
+        }
     }
 
     /// The info pane for a related list's focus: a person's or
