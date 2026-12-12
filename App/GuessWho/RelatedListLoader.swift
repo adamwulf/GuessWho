@@ -39,8 +39,18 @@ struct RelatedListLoader {
             }
             return input
 
-        case .group:
-            return RelatedListInput(focus: focus, focusContact: nil)
+        case .group(let held):
+            // A group value is a snapshot: check it against the group cache,
+            // which knows a rename or a delete. Until that cache is complete
+            // (at launch, or after a failed fetch) trust the held value
+            // rather than call the group gone.
+            var input = RelatedListInput(focus: focus, focusContact: nil)
+            if repository.hasAuthoritativeGroupCache {
+                let live = repository.group(localID: held.localID)
+                input.focusGroup = live
+                if let live { input.focus = .group(live) }
+            }
+            return input
         }
     }
 
@@ -73,7 +83,12 @@ struct RelatedListLoader {
         case .department:
             break
 
-        case .group(let group):
+        case .group:
+            guard let group = input.focusGroup else {
+                // The group is gone: it has no members to show.
+                input.members = []
+                return input
+            }
             input.members = await repository.members(ofGroup: group.localID)
         }
         return input

@@ -213,6 +213,38 @@ struct RelatedListTests {
     }
 
     @Test
+    func aRenamedGroupShowsItsLiveName() {
+        let held = ContactGroup(localID: "g-1", name: "Book Club")
+        let live = ContactGroup(localID: "g-1", name: "Reading Circle")
+        var input = RelatedListInput(focus: .group(held), focusContact: nil)
+        input.focusGroup = live
+
+        let focusRow = RelatedList.sections(for: input)[0].rows[0]
+        #expect(focusRow.title == "Reading Circle")
+        #expect(focusRow.target == .group(live))
+    }
+
+    @Test
+    func aDeletedGroupReadsUnavailableWithNoMembers() {
+        let held = ContactGroup(localID: "g-1", name: "Book Club")
+        var input = RelatedListInput(focus: .group(held), focusContact: nil)
+        input.focusGroup = nil
+        input.members = [person("Ada")]
+
+        let sections = RelatedList.sections(for: input)
+        #expect(kinds(sections) == [.focus])
+        #expect(sections[0].rows[0].title == "Unavailable")
+        #expect(sections[0].rows[0].caption == "Group")
+
+        var previous = RelatedListInput(focus: .group(held), focusContact: nil)
+        previous.members = [person("Zoe")]
+        #expect(input.keepingSlowReads(of: previous).members.map(\.displayName) == ["Ada"])
+        var gone = RelatedListInput(focus: .group(held), focusContact: nil)
+        gone.focusGroup = nil
+        #expect(gone.keepingSlowReads(of: previous).members.isEmpty)
+    }
+
+    @Test
     func anUnnamedGroupReadsGroup() {
         let group = ContactGroup(localID: "g-1", name: "")
         let sections = RelatedList.sections(for: RelatedListInput(focus: .group(group), focusContact: nil))

@@ -108,6 +108,10 @@ struct RelatedListInput {
     var focus: RelatedFocus
     /// The focus's own record for a `.contact` focus; nil when it is gone.
     var focusContact: Contact?
+    /// The live group for a `.group` focus: the focus's own value until the
+    /// loader checks it against the group cache, which can find it renamed,
+    /// or gone (nil).
+    var focusGroup: ContactGroup?
     /// A person's organization (from their company field), or a department's
     /// organization.
     var organization: Contact?
@@ -129,14 +133,18 @@ struct RelatedListInput {
     init(focus: RelatedFocus, focusContact: Contact?) {
         self.focus = focus
         self.focusContact = focusContact
+        if case .group(let group) = focus {
+            focusGroup = group
+        }
     }
 
-    /// Whether the focus still names something: a contact focus whose record
-    /// is gone shows "Unavailable" and has nothing related.
+    /// Whether the focus still names something: a contact or group focus
+    /// that is gone shows "Unavailable" and has nothing related.
     var focusResolves: Bool {
         switch focus {
         case .contact: focusContact != nil
-        case .department, .group: true
+        case .group: focusGroup != nil
+        case .department: true
         }
     }
 
@@ -165,6 +173,8 @@ enum RelatedList {
     static func sections(for input: RelatedListInput) -> [RelatedSection] {
         var builder = Builder(focus: input.focus)
         builder.add(focusRow(for: input))
+        // Nothing is related to a record that is gone.
+        guard input.focusResolves else { return builder.sections }
 
         switch input.focus {
         case .contact(let focusID):
@@ -232,8 +242,13 @@ enum RelatedList {
                 title: departmentTitle(ref.department),
                 caption: input.organization?.displayName ?? ""
             )
-        case .group(let group):
-            return RelatedRow(section: .focus, target: input.focus, title: groupTitle(group), caption: "Group")
+        case .group:
+            // The live group: a rename shows its new name, and the row opens
+            // the group as it is now.
+            guard let group = input.focusGroup else {
+                return RelatedRow(section: .focus, target: input.focus, title: "Unavailable", caption: "Group")
+            }
+            return RelatedRow(section: .focus, target: .group(group), title: groupTitle(group), caption: "Group")
         }
     }
 

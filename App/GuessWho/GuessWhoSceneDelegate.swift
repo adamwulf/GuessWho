@@ -905,7 +905,20 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
             }
 
         case .group(let group):
-            showGroupMembers(scope: .group(group), appDelegate: appDelegate)
+            // Open the group as it is now. One the complete group cache no
+            // longer has was deleted: show the placeholder rather than a
+            // members page that would only close itself again.
+            let repository = appDelegate.contactsRepository
+            guard repository.hasAuthoritativeGroupCache else {
+                showGroupMembers(scope: .group(group), appDelegate: appDelegate)
+                return
+            }
+            guard let live = repository.group(localID: group.localID) else {
+                installDetailPlaceholder(in: split, for: .groups)
+                syncSelectionToTop(nil)
+                return
+            }
+            showGroupMembers(scope: .group(live), appDelegate: appDelegate)
         }
     }
 
