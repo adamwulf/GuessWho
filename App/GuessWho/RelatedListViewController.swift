@@ -239,7 +239,10 @@ final class RelatedListViewController: UIViewController {
             .contactsRepositoryDidReload, .contactsRepositoryGroupMembershipDidChange, .contactLinksDidChange,
         ]
         for name in names {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                // Read the flags here: Notification isn't Sendable.
+                let matters = note.name != .contactsRepositoryDidReload || RelatedList.reloadMatters(note.userInfo)
+                guard matters else { return }
                 MainActor.assumeIsolated {
                     self?.scheduleReload()
                 }

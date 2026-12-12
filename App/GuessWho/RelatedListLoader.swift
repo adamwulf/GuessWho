@@ -54,9 +54,15 @@ struct RelatedListLoader {
         }
     }
 
-    /// `input` with the slow reads done: a contact's links and groups (read
-    /// together), or a group's members. Each replaces whatever `input`
-    /// carried over from an earlier load (`keepingSlowReads`).
+    /// `input` with the slow reads done: a contact's links, then its groups,
+    /// or a group's members. Each replaces whatever `input` carried over
+    /// from an earlier load (`keepingSlowReads`).
+    ///
+    /// A read in flight can't be stopped, so each one starts only if the
+    /// calling task hasn't been cancelled by then (a newer load, or the list
+    /// going away). One at a time, so a cancel between them skips the group
+    /// walk. A cancelled load returns early with whatever it has; the caller
+    /// discards it.
     func completedInput(_ input: RelatedListInput) async -> RelatedListInput {
         var input = input
         switch input.focus {
@@ -67,18 +73,18 @@ struct RelatedListLoader {
                 input.groups = []
                 return input
             }
-            async let links = repository.links(for: id)
-            async let groups = repository.groups(containing: contact)
+            guard !Task.isCancelled else { return input }
             // Oldest link first, as on the card.
-            let sortedLinks = await links.sorted {
+            let links = await repository.links(for: id).sorted {
                 ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString)
             }
-            input.linked = sortedLinks.flatMap { link in
+            input.linked = links.flatMap { link in
                 repository.linkedContacts(of: link, for: id).compactMap { participant in
                     participant.map { RelatedListInput.LinkedParticipant(contact: $0, note: link.note) }
                 }
             }
-            input.groups = await groups
+            guard !Task.isCancelled else { return input }
+            input.groups = await repository.groups(containing: contact)
 
         case .department:
             break
@@ -89,6 +95,7 @@ struct RelatedListLoader {
                 input.members = []
                 return input
             }
+            guard !Task.isCancelled else { return input }
             input.members = await repository.members(ofGroup: group.localID)
         }
         return input

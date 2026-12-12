@@ -400,6 +400,35 @@ struct RelatedListTests {
         #expect(fresh.keepingSlowReads(of: nil).groups.isEmpty)
     }
 
+    // MARK: - Which reloads matter
+
+    @Test
+    func aPresentationOnlyReloadIsSkipped() {
+        // A sort or filter change, or the "viewed" stamp every card open writes.
+        let presentationOnly: [AnyHashable: Any] = [
+            ContactsRepositoryDidReloadKey.contactDataChanged: false,
+            ContactsRepositoryDidReloadKey.mailContactProjectionChanged: false,
+        ]
+        #expect(RelatedList.reloadMatters(presentationOnly) == false)
+    }
+
+    @Test
+    func aReloadThatMayChangeRecordsOrGroupsMatters() {
+        // Contact records changed.
+        #expect(RelatedList.reloadMatters([
+            ContactsRepositoryDidReloadKey.contactDataChanged: true,
+            ContactsRepositoryDidReloadKey.mailContactProjectionChanged: false,
+        ]))
+        // A group was created, renamed, or deleted, or groups finished loading.
+        #expect(RelatedList.reloadMatters([
+            ContactsRepositoryDidReloadKey.contactDataChanged: false,
+            ContactsRepositoryDidReloadKey.mailContactProjectionChanged: true,
+        ]))
+        // A post that says nothing must be taken to change everything.
+        #expect(RelatedList.reloadMatters(nil))
+        #expect(RelatedList.reloadMatters([:]))
+    }
+
     // MARK: - Department rename
 
     @Test

@@ -213,6 +213,25 @@ enum RelatedList {
         return builder.sections
     }
 
+    /// Whether a `.contactsRepositoryDidReload` with this `userInfo` can
+    /// change a related list. The repository marks a presentation-only post
+    /// with both `contactDataChanged` and `mailContactProjectionChanged`
+    /// false: a sort or filter change, a timestamp stamp (every card open
+    /// writes one), a folder change. None of those touches a record, a link,
+    /// or a group, and a load reads every link on disk and walks the
+    /// Contacts groups, so such a post is skipped. A group create, rename,
+    /// or delete posts `contactDataChanged: false` but leaves
+    /// `mailContactProjectionChanged` true, so it still reloads. A missing
+    /// flag counts as a change.
+    static func reloadMatters(_ userInfo: [AnyHashable: Any]?) -> Bool {
+        func flag(_ key: String) -> Bool {
+            guard let value = userInfo?[key] else { return true }
+            return (value as? Bool) ?? true
+        }
+        return flag(ContactsRepositoryDidReloadKey.contactDataChanged)
+            || flag(ContactsRepositoryDidReloadKey.mailContactProjectionChanged)
+    }
+
     /// The caption a contact row gets when its section has nothing more
     /// specific to say: a person's job title and company, as in the People
     /// list; nothing for an organization.
