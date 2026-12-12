@@ -20,8 +20,12 @@ middle pane.
 - **Not yet seen running.** Hand check owed: a favorite person, organization,
   and department in the sidebar; drill into each kind of row; Back; the
   focus row's click; the People or Organizations sidebar row afterwards
-  (it should mount the full list); and an unsaved card edit when clicking a
-  related row (it should ask first).
+  (it should mount the full list); an unsaved card edit when clicking a
+  related row (it should ask first); Back with an unsaved card edit, both
+  Keep Editing and Discard, from two stack levels (nothing should pop on
+  Keep Editing); renaming a department from its members page while the
+  middle pane is focused on it; and removing a link on a card while its
+  owner is the middle pane's focus, in local storage mode.
 
 ### Decisions locked (2026-12-11, Adam)
 
