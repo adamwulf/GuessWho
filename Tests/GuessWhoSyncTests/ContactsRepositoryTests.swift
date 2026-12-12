@@ -236,4 +236,44 @@ struct ContactsRepositoryTests {
         #expect(repository.departments(in: org) == ["R&D", "Research"])
         #expect(repository.contactsAssociated(with: org, inDepartment: "R&D").map(\.localID) == ["ada", "charles"])
     }
+
+    @Test @MainActor
+    func renamingADepartmentAnnouncesTheRenameBeforeTheReload() async throws {
+        let org = Contact(localID: "org", contactType: .organization, organizationName: "Analytical Engine")
+        let ada = Contact(
+            localID: "ada", givenName: "Ada", departmentName: "Engineering", organizationName: "Analytical Engine"
+        )
+        // A per-test center: the rename post must come from this repository.
+        let center = NotificationCenter()
+        let repository = ContactsRepository(
+            contacts: InMemoryContactStore(contacts: [org, ada]), notificationCenter: center
+        )
+        await repository.reload()
+
+        var posts: [Notification.Name] = []
+        var renames: [[AnyHashable: Any]] = []
+        let names: [Notification.Name] = [.contactsRepositoryDepartmentDidRename, .contactsRepositoryDidReload]
+        let observers = names.map { name in
+            center.addObserver(forName: name, object: repository, queue: nil) { note in
+                posts.append(note.name)
+                if note.name == .contactsRepositoryDepartmentDidRename {
+                    renames.append(note.userInfo ?? [:])
+                }
+            }
+        }
+        defer { observers.forEach(center.removeObserver) }
+
+        // Nothing renamed: a blank new name, or a department no one carries.
+        try await repository.renameDepartment(from: "Engineering", to: "  ", in: org)
+        try await repository.renameDepartment(from: "Research", to: "Lab", in: org)
+        #expect(renames.isEmpty)
+
+        try await repository.renameDepartment(from: " engineering ", to: "  R&D ", in: org)
+        #expect(posts == [.contactsRepositoryDepartmentDidRename, .contactsRepositoryDidReload])
+        #expect(renames.count == 1)
+        let info = renames.first ?? [:]
+        #expect(info[ContactsRepositoryDepartmentDidRenameKey.organizationID] as? ContactID == org.contactID)
+        #expect(info[ContactsRepositoryDepartmentDidRenameKey.oldName] as? String == " engineering ")
+        #expect(info[ContactsRepositoryDepartmentDidRenameKey.newName] as? String == "R&D")
+    }
 }

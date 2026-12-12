@@ -13,12 +13,25 @@ enum RelatedFocus: Hashable, Sendable {
     /// match trimmed and case-insensitively, as department membership does.
     /// A department is known only by its name, so without this a list
     /// focused on it would go on looking for the old name and find no one.
-    func renamingDepartment(in organizationID: ContactID, from old: String, to new: String) -> RelatedFocus? {
-        guard case .department(let ref) = self, ref.organizationID == organizationID else { return nil }
+    ///
+    /// `isSameOrganization` compares the focus's organization token with
+    /// the rename's. Two tokens for one record can differ (one taken before
+    /// the record got its GuessWho ID), so a caller with a repository should
+    /// compare the records they resolve to. The renamed focus keeps its own
+    /// token.
+    func renamingDepartment(
+        in organizationID: ContactID,
+        from old: String,
+        to new: String,
+        isSameOrganization: (ContactID, ContactID) -> Bool = { $0 == $1 }
+    ) -> RelatedFocus? {
+        guard case .department(let ref) = self, isSameOrganization(ref.organizationID, organizationID) else {
+            return nil
+        }
         let normalized = { (name: String) in name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, normalized(ref.department) == normalized(old) else { return nil }
-        return .department(DepartmentReference(organizationID: organizationID, department: newName))
+        return .department(DepartmentReference(organizationID: ref.organizationID, department: newName))
     }
 }
 

@@ -1315,21 +1315,7 @@ final class GuessWhoSceneDelegate: UIResponder, UIWindowSceneDelegate {
         members.didSelectContacts = { [weak self, weak nav] contacts in
             self?.pushCatalystContactDetailStack(contacts: contacts, on: nav, appDelegate: appDelegate)
         }
-        members.didRename = { [weak self] old, new in
-            self?.relatedListsDidRenameDepartment(in: ref.organizationID, from: old, to: new)
-        }
         return members
-    }
-
-    /// A department was renamed from its members page in the info pane. The
-    /// middle pane's related lists know a department only by its name, so
-    /// each one focused on it follows the new name; without this the list
-    /// keeps the old name and finds no one in it.
-    private func relatedListsDidRenameDepartment(in organizationID: ContactID, from old: String, to new: String) {
-        guard let split, let nav = supplementaryNavigationController(in: split) else { return }
-        for case let list as RelatedListViewController in nav.viewControllers {
-            list.departmentRenamed(in: organizationID, from: old, to: new)
-        }
     }
 
     /// Push a `GroupMembersListViewController` for `ref` onto the secondary-column

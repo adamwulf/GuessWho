@@ -22,10 +22,6 @@ final class DepartmentMembersListViewController: UIViewController {
     /// without us holding a reference to the nav stack or the split.
     var didSelectContact: (Contact) -> Void = { _ in }
     var didSelectContacts: ([Contact]) -> Void = { _ in }
-    /// A rename from this list's Edit button succeeded: the department's old
-    /// name, then its new one. Anything else showing the department by name
-    /// (the Mac's related list) follows it here.
-    var didRename: (_ from: String, _ to: String) -> Void = { _, _ in }
 
     /// The organization whose department this list shows. Captured at init as a
     /// fallback; each recompute re-resolves the freshest record from the
@@ -274,16 +270,14 @@ final class DepartmentMembersListViewController: UIViewController {
         guard !trimmed.isEmpty, trimmed != department else { return }
         Task { @MainActor in
             do {
-                let oldName = department
                 try await repository.renameDepartment(
-                    from: oldName, to: trimmed, in: currentOrganization
+                    from: department, to: trimmed, in: currentOrganization
                 )
                 department = trimmed
                 title = Self.title(for: trimmed)
                 recomputeMembers()
                 applySnapshot(animated: true)
                 updateFavoriteButton()
-                didRename(oldName, trimmed)
             } catch {
                 presentRenameError(error)
             }

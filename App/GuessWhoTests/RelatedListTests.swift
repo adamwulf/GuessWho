@@ -394,6 +394,23 @@ struct RelatedListTests {
     }
 
     @Test
+    func aRenameSentWithAnotherTokenForTheSameOrganizationStillApplies() {
+        // The list may hold a token from before the organization got its
+        // GuessWho ID while the rename names it by its current one; the
+        // caller decides, through the repository, that both are one record.
+        let held = organization("Rice University")
+        let current = organization("Rice University")
+        let focus = RelatedFocus.department(DepartmentReference(organizationID: held.contactID, department: "Lilie"))
+
+        #expect(focus.renamingDepartment(in: current.contactID, from: "Lilie", to: "Lab") == nil)
+        let renamed = focus.renamingDepartment(
+            in: current.contactID, from: "Lilie", to: "Lab", isSameOrganization: { _, _ in true }
+        )
+        // The focus keeps the token it held.
+        #expect(renamed == .department(DepartmentReference(organizationID: held.contactID, department: "Lab")))
+    }
+
+    @Test
     func linkedParticipantsSplitIntoContactsAndOrganizations() {
         let ada = person("Ada")
         let alan = person("Alan")

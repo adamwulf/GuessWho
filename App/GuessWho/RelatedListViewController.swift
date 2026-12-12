@@ -135,11 +135,21 @@ final class RelatedListViewController: UIViewController {
         didReturnToFocus(focus, focusContact)
     }
 
-    /// `organizationID`'s department `old` is now called `new`. A list
-    /// focused on it follows the new name; any other list ignores this (its
-    /// department rows come back renamed with the reload the rename posts).
-    func departmentRenamed(in organizationID: ContactID, from old: String, to new: String) {
-        guard let renamed = focus.renamingDepartment(in: organizationID, from: old, to: new) else { return }
+    /// `organizationID`'s department `old` is now called `new`
+    /// (`.contactsRepositoryDepartmentDidRename`, from any window or the MCP
+    /// tool). A list focused on it follows the new name, even while it sits
+    /// under a pushed list; any other list ignores this (its department rows
+    /// come back renamed with the reload the rename posts). Organizations
+    /// are compared by the record their tokens resolve to.
+    private func departmentRenamed(in organizationID: ContactID, from old: String, to new: String) {
+        let repository = repository
+        let renamed = focus.renamingDepartment(in: organizationID, from: old, to: new) { held, sent in
+            if held == sent { return true }
+            guard let heldRecord = repository.contact(id: held),
+                  let sentRecord = repository.contact(id: sent) else { return false }
+            return heldRecord.contactID == sentRecord.contactID
+        }
+        guard let renamed else { return }
         focus = renamed
         scheduleReload()
     }
@@ -240,6 +250,18 @@ final class RelatedListViewController: UIViewController {
         observers.append(center.addObserver(forName: .favoritesDidChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.reconfigureAllRows()
+            }
+        })
+        observers.append(center.addObserver(
+            forName: .contactsRepositoryDepartmentDidRename, object: nil, queue: .main
+        ) { [weak self] note in
+            // Read the payload here: Notification isn't Sendable.
+            let info = note.userInfo
+            guard let organizationID = info?[ContactsRepositoryDepartmentDidRenameKey.organizationID] as? ContactID,
+                  let old = info?[ContactsRepositoryDepartmentDidRenameKey.oldName] as? String,
+                  let new = info?[ContactsRepositoryDepartmentDidRenameKey.newName] as? String else { return }
+            MainActor.assumeIsolated {
+                self?.departmentRenamed(in: organizationID, from: old, to: new)
             }
         })
     }
