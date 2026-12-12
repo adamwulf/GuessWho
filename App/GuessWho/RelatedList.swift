@@ -7,6 +7,19 @@ enum RelatedFocus: Hashable, Sendable {
     case contact(ContactID)
     case department(DepartmentReference)
     case group(ContactGroup)
+
+    /// This focus after `organizationID`'s department `old` was renamed to
+    /// `new`, or nil when the rename is about some other department. Names
+    /// match trimmed and case-insensitively, as department membership does.
+    /// A department is known only by its name, so without this a list
+    /// focused on it would go on looking for the old name and find no one.
+    func renamingDepartment(in organizationID: ContactID, from old: String, to new: String) -> RelatedFocus? {
+        guard case .department(let ref) = self, ref.organizationID == organizationID else { return nil }
+        let normalized = { (name: String) in name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let newName = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newName.isEmpty, normalized(ref.department) == normalized(old) else { return nil }
+        return .department(DepartmentReference(organizationID: organizationID, department: newName))
+    }
 }
 
 /// One sub-list of a related list, in display order (`rawValue`). Every kind

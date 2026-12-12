@@ -125,6 +125,15 @@ final class RelatedListViewController: UIViewController {
         didReturnToFocus(focus, focusContact)
     }
 
+    /// `organizationID`'s department `old` is now called `new`. A list
+    /// focused on it follows the new name; any other list ignores this (its
+    /// department rows come back renamed with the reload the rename posts).
+    func departmentRenamed(in organizationID: ContactID, from old: String, to new: String) {
+        guard let renamed = focus.renamingDepartment(in: organizationID, from: old, to: new) else { return }
+        focus = renamed
+        reloadOrDefer()
+    }
+
     // MARK: - Loading
 
     /// A change that reached the list while it was off screen (under a

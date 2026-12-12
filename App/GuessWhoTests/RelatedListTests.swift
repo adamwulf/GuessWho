@@ -314,6 +314,31 @@ struct RelatedListTests {
         #expect(rows.last?.caption == "Engineer")
     }
 
+    // MARK: - Department rename
+
+    @Test
+    func aRenamedDepartmentFocusFollowsTheNewName() {
+        let rice = organization("Rice University")
+        let focus = RelatedFocus.department(DepartmentReference(organizationID: rice.contactID, department: "Lilie"))
+        #expect(focus.renamingDepartment(in: rice.contactID, from: " lilie ", to: " Lilie Lab ")
+            == .department(DepartmentReference(organizationID: rice.contactID, department: "Lilie Lab")))
+    }
+
+    @Test
+    func aRenameElsewhereLeavesTheFocusAlone() {
+        let rice = organization("Rice University")
+        let other = organization("Other University")
+        let department = RelatedFocus.department(DepartmentReference(organizationID: rice.contactID, department: "Lilie"))
+        // Another department of the same organization.
+        #expect(department.renamingDepartment(in: rice.contactID, from: "MBA", to: "Business") == nil)
+        // The same name at another organization.
+        #expect(department.renamingDepartment(in: other.contactID, from: "Lilie", to: "Lab") == nil)
+        // A blank new name is never a rename.
+        #expect(department.renamingDepartment(in: rice.contactID, from: "Lilie", to: "  ") == nil)
+        // Only a department focus is renamed.
+        #expect(RelatedFocus.contact(rice.contactID).renamingDepartment(in: rice.contactID, from: "Lilie", to: "Lab") == nil)
+    }
+
     @Test
     func linkedParticipantsSplitIntoContactsAndOrganizations() {
         let ada = person("Ada")
