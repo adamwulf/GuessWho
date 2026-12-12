@@ -23,9 +23,14 @@ middle pane.
   (it should mount the full list); an unsaved card edit when clicking a
   related row (it should ask first); Back with an unsaved card edit, both
   Keep Editing and Discard, from two stack levels (nothing should pop on
-  Keep Editing); renaming a department from its members page while the
-  middle pane is focused on it; and removing a link on a card while its
-  owner is the middle pane's focus, in local storage mode.
+  Keep Editing), and no horizontal pan that pops; renaming a department
+  from its members page while the middle pane is focused on it, also with
+  the same department open in a second window; removing a link on a card
+  while its owner is the middle pane's focus, in local storage mode;
+  renaming and deleting a focused group from another window; deleting a
+  focused contact; replacing the photo of a contact listed in the middle
+  pane; and Back in the info pane from a department's members to its
+  organization.
 
 ### Decisions locked (2026-12-11, Adam)
 
@@ -47,9 +52,7 @@ All six findings fixed, one commit each:
    an earlier list there pops before the question. The info pane still
    follows (it asks then), but Keep Editing can't undo the pop.
 2. **A department renamed from its members page left the middle list on the
-   old name.** The members page reports the rename and every related list
-   focused on it follows (`RelatedFocus.renamingDepartment`). A rename made
-   elsewhere (the MCP rename tool) still leaves such a list on the old name.
+   old name.** Fixed; round 2 replaced this fix (see below).
 3. **Link writes from a card didn't refresh the list in local storage
    mode.** `ContactLinksStore` posts `.contactLinksDidChange`. Link writes
    from the MCP tools go through `SyncService` and don't post it.
@@ -59,6 +62,34 @@ All six findings fixed, one commit each:
    (same as the card).
 6. **Slow first paint and superseded loads.** Two-step loads, kept slow
    sections, debounce, and cancellation.
+
+### Review round 2 (2026-12-11, reviewer `review-related-pane-2`)
+
+All seven findings fixed, one commit each:
+
+1. **The content-pan pop (Mac Catalyst 26) bypassed the Back gate.** It is
+   off too.
+2. **A deleted focus kept its last links and groups.** Carry-over needs a
+   focus that still resolves, and a gone focus gets no sections.
+3. **A rename reached only its own window, and organization tokens were
+   compared exactly.** `ContactsRepository.renameDepartment` posts
+   `.contactsRepositoryDepartmentDidRename` before its reload, so every
+   window follows, and so does the MCP rename tool (this closes round 1's
+   gap). Lists compare organizations by the record both tokens resolve to.
+   The round-1 members-page callback and scene relay are gone.
+4. **A group focus kept its old name and outlived a delete.** It is
+   checked against the complete group cache: renamed groups show their live
+   name; deleted ones read Unavailable, and their click shows the
+   placeholder.
+5. **A department focus lost the info pane's Back to the organization.**
+   The info pane is the organization's card with the members pushed on it
+   again, as a department favorite always opened.
+6. **Every card open cost a link scan and a group walk, and cancelled loads
+   still started their reads.** Presentation-only reloads are skipped
+   (`RelatedList.reloadMatters`), and each slow read starts only if the load
+   is still current.
+7. **A replaced photo stayed stale in the list.** A records reload redraws
+   every row that stays.
 
 ## What the user sees
 
