@@ -2,14 +2,14 @@ import Foundation
 
 extension ContactsRepository {
     /// All contacts sharing at least one postal address, independent of the
-    /// current list filters. Resolve the card again in case its ID has changed
-    /// since navigation (for example, after saving its first note).
-    public func contactsLivingWith(_ id: ContactID) -> [Contact] {
-        guard let current = contact(id: id) else { return [] }
-        let addresses = current.postalAddresses.compactMap { PhysicalAddress($0.value) }
+    /// current list filters. Match the address shown on the card, but resolve
+    /// its identity again in case a first write has since assigned an ID.
+    public func contactsLivingWith(_ subject: Contact) -> [Contact] {
+        let addresses = subject.postalAddresses.compactMap { PhysicalAddress($0.value) }
         guard !addresses.isEmpty else { return [] }
 
-        var seen: Set<ContactID> = [current.contactID]
+        let id = subject.contactID
+        var seen: Set<ContactID> = [id, contact(id: id)?.contactID ?? id]
         return contacts.filter { other in
             let matches = other.postalAddresses.contains { entry in
                 guard let candidate = PhysicalAddress(entry.value) else { return false }
@@ -23,36 +23,108 @@ extension ContactsRepository {
 }
 
 private struct PhysicalAddress {
-    let street: [String]
-    let address: PostalAddress
+    private let street: [String]
+    private let address: PostalAddress
+
+    private static let suffixes = [
+        "street": "st", "road": "rd", "avenue": "ave", "boulevard": "blvd",
+        "lane": "ln", "drive": "dr", "court": "ct", "place": "pl",
+        "circle": "cir", "parkway": "pkwy", "highway": "hwy", "terrace": "ter",
+    ]
 
     init?(_ address: PostalAddress) {
-        street = EventLocationMatcher.tokens(address.street)
-        guard !street.isEmpty else { return nil }
+        var words = EventLocationMatcher.tokens(address.street)
+        guard !words.isEmpty else { return nil }
+        // Only abbreviate a suffix, never a name like St Paul or Avenue A.
+        let unit = words.firstIndex { ["apt", "apartment", "unit", "suite", "ste"].contains($0) }
+        let end = unit ?? words.endIndex
+        if end > 1, let short = Self.suffixes[words[end - 1]] {
+            words[end - 1] = short
+        }
+        if let unit, words[unit] == "apartment" { words[unit] = "apt" }
+        street = words
         self.address = address
     }
 
     /// Compare the whole street (including any unit), never just a prefix.
-    /// Optional details can be omitted on one card but must not contradict
-    /// each other. Prefer the country code when both cards have one.
+    /// A street alone can match another street-only card, but cannot put
+    /// someone in every city with that street. Otherwise require a shared
+    /// city or postal code and reject contradictory details.
     func matches(_ other: PhysicalAddress) -> Bool {
         guard street == other.street else { return false }
         let lhs = address
         let rhs = other.address
+        let city = Self.normalized(lhs.city)
+        let otherCity = Self.normalized(rhs.city)
+        let country = Self.country(lhs)
+        let otherCountry = Self.country(rhs)
+        let region = country.isEmpty ? otherCountry : country
+        let zip = Self.postalCode(lhs.postalCode, region: region)
+        let otherZip = Self.postalCode(rhs.postalCode, region: region)
         func compatible(_ a: String, _ b: String) -> Bool {
-            let left = EventLocationMatcher.tokens(a)
-            let right = EventLocationMatcher.tokens(b)
-            return left.isEmpty || right.isEmpty || left == right
+            a.isEmpty || b.isEmpty || a == b
         }
 
-        guard compatible(lhs.city, rhs.city),
-              compatible(lhs.state, rhs.state),
-              compatible(lhs.postalCode, rhs.postalCode),
-              compatible(lhs.subLocality, rhs.subLocality),
-              compatible(lhs.subAdministrativeArea, rhs.subAdministrativeArea) else { return false }
-        if !lhs.isoCountryCode.isEmpty && !rhs.isoCountryCode.isEmpty {
-            return compatible(lhs.isoCountryCode, rhs.isoCountryCode)
+        let sameCity = !city.isEmpty && city == otherCity
+        let samePostalCode = !zip.isEmpty && zip == otherZip
+        let streetOnly = city.isEmpty && otherCity.isEmpty && zip.isEmpty && otherZip.isEmpty
+        guard sameCity || samePostalCode || streetOnly,
+              compatible(city, otherCity), compatible(zip, otherZip),
+              compatible(country, otherCountry) else { return false }
+
+        func state(_ name: String) -> String {
+            let key = Self.normalized(name)
+            guard region.isEmpty || region == "us" else { return key }
+            return Self.usStates[key] ?? key
         }
-        return compatible(lhs.country, rhs.country)
+        return compatible(state(lhs.state), state(rhs.state))
+            && compatible(Self.normalized(lhs.subLocality), Self.normalized(rhs.subLocality))
+            && compatible(Self.normalized(lhs.subAdministrativeArea), Self.normalized(rhs.subAdministrativeArea))
     }
+
+    private static func normalized(_ string: String) -> String {
+        EventLocationMatcher.tokens(string).joined(separator: " ")
+    }
+
+    private static func postalCode(_ string: String, region: String) -> String {
+        let code = EventLocationMatcher.tokens(string).joined()
+        if region.isEmpty || region == "us", code.count == 9, code.allSatisfy(\.isNumber) {
+            return String(code.prefix(5)) // ZIP+4
+        }
+        return code
+    }
+
+    private static func country(_ address: PostalAddress) -> String {
+        // The visible country can be edited without changing the stored ISO code.
+        let name = normalized(address.country)
+        if name.isEmpty { return normalized(address.isoCountryCode) }
+        if ["united states", "united states of america", "usa", "u s a", "u s"].contains(name) { return "us" }
+        return countryCodes[name] ?? name
+    }
+
+    private static let countryCodes: [String: String] = {
+        var codes: [String: String] = [:]
+        for locale in [Locale(identifier: "en_US"), Locale.current] {
+            for region in Locale.Region.isoRegions {
+                if let name = locale.localizedString(forRegionCode: region.identifier) {
+                    codes[normalized(name)] = region.identifier.lowercased()
+                }
+            }
+        }
+        return codes
+    }()
+
+    private static let usStates = [
+        "alabama": "al", "alaska": "ak", "arizona": "az", "arkansas": "ar", "california": "ca",
+        "colorado": "co", "connecticut": "ct", "delaware": "de", "district of columbia": "dc",
+        "florida": "fl", "georgia": "ga", "hawaii": "hi", "idaho": "id", "illinois": "il",
+        "indiana": "in", "iowa": "ia", "kansas": "ks", "kentucky": "ky", "louisiana": "la",
+        "maine": "me", "maryland": "md", "massachusetts": "ma", "michigan": "mi", "minnesota": "mn",
+        "mississippi": "ms", "missouri": "mo", "montana": "mt", "nebraska": "ne", "nevada": "nv",
+        "new hampshire": "nh", "new jersey": "nj", "new mexico": "nm", "new york": "ny",
+        "north carolina": "nc", "north dakota": "nd", "ohio": "oh", "oklahoma": "ok", "oregon": "or",
+        "pennsylvania": "pa", "rhode island": "ri", "south carolina": "sc", "south dakota": "sd",
+        "tennessee": "tn", "texas": "tx", "utah": "ut", "vermont": "vt", "virginia": "va",
+        "washington": "wa", "west virginia": "wv", "wisconsin": "wi", "wyoming": "wy",
+    ]
 }

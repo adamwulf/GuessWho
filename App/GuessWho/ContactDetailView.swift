@@ -758,7 +758,7 @@ struct ContactDetailView: View {
 
                 infoSection(contact)
 
-                LivesWithSection(contactID: contact.contactID)
+                LivesWithSection(contact: contact)
 
                 contactNotesSection(contact)
 
@@ -2360,10 +2360,10 @@ struct ContactDetailView: View {
     /// Keep the address scan independent of unrelated updates to the card.
     struct LivesWithSection: View {
         @Environment(ContactsRepository.self) private var repository
-        let contactID: ContactID
+        let contact: Contact
 
         var body: some View {
-            let matches = repository.contactsLivingWith(contactID)
+            let matches = repository.contactsLivingWith(contact)
             if !matches.isEmpty {
                 TitledSection("Lives with") {
                     ForEach(matches, id: \.contactID) { other in

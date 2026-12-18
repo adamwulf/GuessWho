@@ -31,8 +31,8 @@ struct LivesWithTests {
         let repository = await loaded([zoe, current, ada, person("Pat", PostalAddress(street: "9 High St"))])
         repository.peopleSearch = "Chris"
 
-        #expect(repository.contactsLivingWith(current.contactID).map(\.contactID) == [ada.contactID, zoe.contactID])
-        #expect(repository.contactsLivingWith(ada.contactID).map(\.contactID) == [current.contactID, zoe.contactID])
+        #expect(repository.contactsLivingWith(current).map(\.contactID) == [ada.contactID, zoe.contactID])
+        #expect(repository.contactsLivingWith(ada).map(\.contactID) == [current.contactID, zoe.contactID])
     }
 
     @Test
@@ -44,7 +44,7 @@ struct LivesWithTests {
         let contacts = [none, blank, city, only]
         let repository = await loaded(contacts)
         for contact in contacts {
-            #expect(repository.contactsLivingWith(contact.contactID).isEmpty)
+            #expect(repository.contactsLivingWith(contact).isEmpty)
         }
     }
 
@@ -55,15 +55,37 @@ struct LivesWithTests {
         let current = person("Chris", home)
         let repository = await loaded([
             current,
-            person("A", PostalAddress(street: "12 Main St Apt 2")),
-            person("B", PostalAddress(street: "112 Main St")),
+            person("A", PostalAddress(street: "12 Main St Apt 2", city: "Austin")),
+            person("B", PostalAddress(street: "112 Main St", city: "Austin")),
             person("C", PostalAddress(street: home.street, city: "Dallas")),
-            person("D", PostalAddress(street: home.street, state: "CA")),
-            person("E", PostalAddress(street: home.street, postalCode: "78702")),
-            person("F", PostalAddress(street: home.street, country: "Canada")),
-            person("G", PostalAddress(street: home.street, isoCountryCode: "CA")),
+            person("D", PostalAddress(street: home.street, city: home.city, state: "CA")),
+            person("E", PostalAddress(street: home.street, city: home.city, postalCode: "78702")),
+            person("F", PostalAddress(street: home.street, city: home.city, country: "Canada")),
+            person("G", PostalAddress(street: home.street, city: home.city, isoCountryCode: "CA")),
+            person("H", PostalAddress(street: home.street)),
         ])
-        #expect(repository.contactsLivingWith(current.contactID).isEmpty)
+        #expect(repository.contactsLivingWith(current).isEmpty)
+    }
+
+    @Test
+    func commonAbbreviationsAndZipExtensionsPreserveApartmentNumbers() async {
+        let home = person("Chris", PostalAddress(street: "12 Main Street\nApartment 4", state: "Texas",
+                                                postalCode: "78701-1234", country: "United States"))
+        let same = person("Sam", PostalAddress(street: "12 Main St. Apt 4", state: "TX", postalCode: "78701", isoCountryCode: "US"))
+        let neighbor = person("Pat", PostalAddress(street: "12 Main St Apt 5", postalCode: "78701"))
+        let repository = await loaded([home, same, neighbor])
+        #expect(repository.contactsLivingWith(home).map(\.contactID) == [same.contactID])
+    }
+
+    @Test
+    func usesDisplayedAddressEvenWhenTheCacheHasChanged() async {
+        let home = PostalAddress(street: "8 Main Rd", city: "Toronto", country: "Canada", isoCountryCode: "US")
+        let displayed = person("Chris", home)
+        let moved = person("Chris", PostalAddress(street: "17 North St"))
+        let sam = person("Sam", PostalAddress(street: home.street, city: home.city, country: "Canada", isoCountryCode: "CA"))
+        let repository = await loaded([moved, sam])
+        #expect(repository.contactsLivingWith(displayed).map(\.contactID) == [sam.contactID])
+        #expect(repository.contactsLivingWith(moved).isEmpty)
     }
 
     @Test
@@ -78,6 +100,6 @@ struct LivesWithTests {
         duplicate.localID = "second-card"
         let repository = await loaded([current, other, duplicate])
 
-        #expect(repository.contactsLivingWith(original.contactID).map(\.contactID) == [other.contactID])
+        #expect(repository.contactsLivingWith(original).map(\.contactID) == [other.contactID])
     }
 }
