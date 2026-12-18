@@ -31,25 +31,34 @@ private struct PhysicalAddress {
         "lane": "ln", "drive": "dr", "court": "ct", "place": "pl",
         "circle": "cir", "parkway": "pkwy", "highway": "hwy", "terrace": "ter",
     ]
+    private static let directions: Set<String> = [
+        "n", "s", "e", "w", "ne", "nw", "se", "sw",
+        "north", "south", "east", "west", "northeast", "northwest", "southeast", "southwest",
+    ]
 
     init?(_ address: PostalAddress) {
-        var words = EventLocationMatcher.tokens(address.street)
+        let streetLine = address.street.replacingOccurrences(of: "#", with: " unit ")
+        var words = EventLocationMatcher.tokens(streetLine)
         guard !words.isEmpty else { return nil }
-        // Only abbreviate a suffix, never a name like St Paul or Avenue A.
+        // Keep the unit and direction, but look past them for the street suffix.
         let unit = words.firstIndex { ["apt", "apartment", "unit", "suite", "ste"].contains($0) }
-        let end = unit ?? words.endIndex
+        if let unit {
+            // "Apt #4" and "#4" both carry a single unit designator.
+            if unit + 1 < words.count, words[unit + 1] == "unit" { words.remove(at: unit + 1) }
+            words[unit] = ["suite", "ste"].contains(words[unit]) ? "suite" : "unit"
+        }
+        var end = unit ?? words.endIndex
+        if end > 0, Self.directions.contains(words[end - 1]) { end -= 1 }
         if end > 1, let short = Self.suffixes[words[end - 1]] {
             words[end - 1] = short
         }
-        if let unit, words[unit] == "apartment" { words[unit] = "apt" }
         street = words
         self.address = address
     }
 
     /// Compare the whole street (including any unit), never just a prefix.
-    /// A street alone can match another street-only card, but cannot put
-    /// someone in every city with that street. Otherwise require a shared
-    /// city or postal code and reject contradictory details.
+    /// Require a shared city or postal code and reject contradictory details.
+    /// When both are missing, only match equally detailed addresses.
     func matches(_ other: PhysicalAddress) -> Bool {
         guard street == other.street else { return false }
         let lhs = address
@@ -61,15 +70,12 @@ private struct PhysicalAddress {
         let region = country.isEmpty ? otherCountry : country
         let zip = Self.postalCode(lhs.postalCode, region: region)
         let otherZip = Self.postalCode(rhs.postalCode, region: region)
-        func compatible(_ a: String, _ b: String) -> Bool {
-            a.isEmpty || b.isEmpty || a == b
-        }
-
         let sameCity = !city.isEmpty && city == otherCity
         let samePostalCode = !zip.isEmpty && zip == otherZip
-        let streetOnly = city.isEmpty && otherCity.isEmpty && zip.isEmpty && otherZip.isEmpty
-        guard sameCity || samePostalCode || streetOnly,
-              compatible(city, otherCity), compatible(zip, otherZip),
+        func compatible(_ a: String, _ b: String) -> Bool {
+            a == b || ((sameCity || samePostalCode) && (a.isEmpty || b.isEmpty))
+        }
+        guard compatible(city, otherCity), compatible(zip, otherZip),
               compatible(country, otherCountry) else { return false }
 
         func state(_ name: String) -> String {

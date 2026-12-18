@@ -78,6 +78,18 @@ struct LivesWithTests {
     }
 
     @Test
+    func suffixBeforeDirectionAndUnitMatchesWithoutDroppingEither() async {
+        let home = person("Chris", PostalAddress(street: "12 Main Street NW #4"))
+        let same = person("Sam", PostalAddress(street: "12 Main St NW Apt #4"))
+        let neighbor = person("Pat", PostalAddress(street: "12 Main St NW #5"))
+        let elsewhere = person("Alex", PostalAddress(street: "12 Main St SW #4"))
+        let withState = person("Ben", PostalAddress(street: "12 Main St NW #4", state: "WA"))
+        let repository = await loaded([home, same, neighbor, elsewhere, withState])
+        #expect(repository.contactsLivingWith(home).map(\.contactID) == [same.contactID])
+        #expect(repository.contactsLivingWith(withState).isEmpty)
+    }
+
+    @Test
     func usesDisplayedAddressEvenWhenTheCacheHasChanged() async {
         let home = PostalAddress(street: "8 Main Rd", city: "Toronto", country: "Canada", isoCountryCode: "US")
         let displayed = person("Chris", home)
