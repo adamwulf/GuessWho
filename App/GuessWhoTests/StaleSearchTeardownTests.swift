@@ -334,7 +334,7 @@ private func staleSearchStubUnused(function: String = #function) -> Never {
 
 /// Serves a fixed contact set. Only the read path matters here — these tests
 /// never write.
-private actor StaleSearchContactStore: ContactStoreProtocol {
+actor StaleSearchContactStore: ContactStoreProtocol {
     private let contacts: [Contact]
 
     init(contacts: [Contact]) {
