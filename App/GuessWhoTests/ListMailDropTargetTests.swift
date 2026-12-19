@@ -179,7 +179,7 @@ private struct SideBySideHost: View {
 }
 
 @MainActor
-private struct HostedWindow {
+struct HostedWindow {
     let window: UIWindow
 
     /// A window in the test host's scene, showing `root`.

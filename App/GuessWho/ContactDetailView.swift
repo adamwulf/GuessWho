@@ -758,6 +758,8 @@ struct ContactDetailView: View {
 
                 infoSection(contact)
 
+                LivesWithSection(contact: contact)
+
                 contactNotesSection(contact)
 
                 sidecarFieldsSection
@@ -2335,7 +2337,7 @@ struct ContactDetailView: View {
         if let organization = associatedOrganization(of: contact) {
             let department = contact.departmentName.trimmingCharacters(in: .whitespacesAndNewlines)
             TitledSection("Associated Organization") {
-                associatedOrganizationRow(organization)
+                ContactReferenceRow(contact: organization)
                     .centeredRowContent()
                 if !department.isEmpty {
                     departmentRow(department, organization: organization)
@@ -2355,24 +2357,47 @@ struct ContactDetailView: View {
         }
     }
 
-    private func associatedOrganizationRow(_ organization: Contact) -> some View {
-        Button {
-            pushContactReference(ContactReference(id: organization.contactID))
-        } label: {
-            ActivityRowLayout {
-                ContactAvatar(contact: organization, diameter: 20)
-            } content: {
-                Text(organization.displayName)
-                    .foregroundStyle(.tint)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+    /// Keep the address scan independent of unrelated updates to the card.
+    struct LivesWithSection: View {
+        @Environment(ContactsRepository.self) private var repository
+        let contact: Contact
+
+        var body: some View {
+            let matches = repository.contactsLivingWith(contact)
+            if !matches.isEmpty {
+                TitledSection("Lives with") {
+                    ForEach(matches, id: \.contactID) { other in
+                        ContactReferenceRow(contact: other)
+                            .centeredRowContent()
+                    }
+                }
             }
         }
-        .buttonStyle(.plain)
+    }
+
+    private struct ContactReferenceRow: View {
+        @Environment(\.pushContactReference) private var pushContactReference
+        let contact: Contact
+
+        var body: some View {
+            Button {
+                pushContactReference(ContactReference(id: contact.contactID))
+            } label: {
+                ActivityRowLayout {
+                    ContactAvatar(contact: contact, diameter: 20)
+                } content: {
+                    Text(contact.displayName)
+                        .foregroundStyle(.tint)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     /// The navigable row for a phantom organization (a company with no record).
-    /// Mirrors `associatedOrganizationRow`, but the avatar is a name-only
+    /// Mirrors `ContactReferenceRow`, but the avatar is a name-only
     /// synthesized organization and the tap opens the read-only phantom page.
     private func phantomOrganizationRow(_ name: String) -> some View {
         let synthetic = Contact(contactType: .organization, organizationName: name)
